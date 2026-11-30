@@ -28,7 +28,8 @@ private func requireBrowserBindings(
 }
 
 public struct BrowserComputeBackend: ComputeBackendDevice, PresentationBackendDevice, SamplerBackendDevice, TextureViewBackendDevice,
-                                     QuerySetBackendDevice, BufferMappingBackendDevice, ExternalTextureBackendDevice {
+                                     QuerySetBackendDevice, BufferMappingBackendDevice, ExternalTextureBackendDevice,
+                                     PipelinedPresentationBackendDevice {
     private let host: any BrowserGPUComputeHost
     public var capabilities: DeviceCapabilities { host.capabilities }
     public var supportsExternalTextures: Bool {
@@ -36,6 +37,10 @@ public struct BrowserComputeBackend: ComputeBackendDevice, PresentationBackendDe
     }
     public var supportsPresentation: Bool {
         (host as? any BrowserGPUPresentationHost)?.supportsPresentation == true
+    }
+
+    public var supportsPipelinedPresentation: Bool {
+        (host as? any PipelinedPresentationBackendDevice)?.supportsPipelinedPresentation == true
     }
 
     public init(host: any BrowserGPUComputeHost) { self.host = host }
@@ -119,6 +124,15 @@ public struct BrowserComputeBackend: ComputeBackendDevice, PresentationBackendDe
     public func destroyComputePipeline(id: ResourceID) async { await host.destroyComputePipeline(id: id) }
     public func submitCommands(_ submission: Submission, commands: [BufferCommand]) async throws -> [[UInt32]] {
         try await host.submitCommands(submission, commands: commands)
+    }
+
+    public func submitCommandList(
+        _ submission: Submission, list: CommandList, onSubmitted: @escaping @Sendable () -> Void
+    ) async throws -> [[UInt32]] {
+        if let pipelined = host as? any PipelinedCommandBackendDevice {
+            return try await pipelined.submitCommandList(submission, list: list, onSubmitted: onSubmitted)
+        }
+        return try await host.submitCommandList(submission, list: list)
     }
 
     public func allocateSampler(id: ResourceID, descriptor: SamplerDescriptor) async throws {
@@ -244,6 +258,16 @@ public struct BrowserComputeBackend: ComputeBackendDevice, PresentationBackendDe
     }
     public func destroyRenderPipeline(id: ResourceID) async {
         await (host as? any BrowserGPURenderHost)?.destroyRenderPipeline(id: id)
+    }
+
+    public func present(
+        _ submission: Submission, source: ResourceID, surface: UInt32, onSubmitted: @escaping @Sendable () -> Void
+    ) async throws {
+        guard let pipelined = host as? any PipelinedPresentationBackendDevice,
+              pipelined.supportsPipelinedPresentation else {
+            throw GPUError.unsupported("Browser host does not support pipelined presentation")
+        }
+        try await pipelined.present(submission, source: source, surface: surface, onSubmitted: onSubmitted)
     }
 
     public func present(_ submission: Submission, source: ResourceID) async throws {

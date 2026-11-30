@@ -35,3 +35,24 @@ import SAGACore
     }
     await device.close()
 }
+
+
+@Test(.timeLimit(.minutes(1))) func pipelinedPresentationStartsAfterAdmissionAndKeepsTheSourcePinned() async throws {
+    let releaseFrame = Gate()
+    let backend = RenderTestBackend(presentationGate: releaseFrame, pipelinesPresentation: true)
+    let device = try await Device.make(backend: backend)
+    let source = try await device.createTexture(.init(width: 8, height: 8, format: .rgba8Unorm, usage: .copySource))
+    let commands = try await device.submitCommands([])
+    await backend.started.wait()
+    let frame = try await device.present(source)
+    await backend.presentStarted.wait()
+    try await device.destroyTexture(source)
+    #expect(await backend.textures.contains(source))
+    await backend.release.release()
+    _ = try await commands.wait()
+    #expect(await backend.textures.contains(source))
+    await releaseFrame.release()
+    try await frame.wait()
+    #expect(!(await backend.textures.contains(source)))
+    await device.close()
+}

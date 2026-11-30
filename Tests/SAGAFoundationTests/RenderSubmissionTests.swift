@@ -6,7 +6,7 @@ import SAGACompiler
 import SAGAShaderIR
 import SAGAMetal
 
-actor RenderTestBackend: PresentationBackendDevice {
+actor RenderTestBackend: PipelinedPresentationBackendDevice {
     nonisolated let capabilities: DeviceCapabilities
     let started = Gate()
     let release = Gate()
@@ -15,17 +15,19 @@ actor RenderTestBackend: PresentationBackendDevice {
     let presentStarted = Gate()
     let presentationGate: Gate?
     nonisolated let supportsPresentation: Bool
+    nonisolated let supportsPipelinedPresentation: Bool
     private(set) var submitted = 0
     private(set) var allocatedRenderPipelines = 0
     private(set) var textures: Set<ResourceID> = []
     private(set) var presented: [ResourceID] = []
 
-    init(allocationGate: Gate? = nil, presentationGate: Gate? = nil,
+    init(allocationGate: Gate? = nil, presentationGate: Gate? = nil, pipelinesPresentation: Bool = false,
          capabilities: DeviceCapabilities = try! .init(maxBufferSize: 4096, maxTextureDimension2D: 32)) {
         self.capabilities = capabilities
         self.allocationGate = allocationGate
         self.presentationGate = presentationGate
         self.supportsPresentation = presentationGate != nil
+        self.supportsPipelinedPresentation = pipelinesPresentation
     }
     func allocateBuffer(id: ResourceID, descriptor: BufferDescriptor) {}
     func destroyBuffer(id: ResourceID) {}
@@ -45,6 +47,20 @@ actor RenderTestBackend: PresentationBackendDevice {
         await presentStarted.release()
         if let presentationGate { await presentationGate.wait() }
     }
+    func submitCommandList(
+        _ submission: Submission, list: CommandList, onSubmitted: @escaping @Sendable () -> Void
+    ) async throws -> [[UInt32]] {
+        if supportsPipelinedPresentation { onSubmitted() }
+        return try await submitCommands(submission, commands: list.expandedCommands())
+    }
+
+    func present(
+        _ submission: Submission, source: ResourceID, surface: UInt32, onSubmitted _: @escaping @Sendable () -> Void
+    ) async throws {
+        guard surface == 0 else { throw GPUError.unsupported("Backend does not have the requested surface") }
+        await present(submission, source: source)
+    }
+
     func submitCommands(_ submission: Submission, commands: [BufferCommand]) async throws -> [[UInt32]] {
         submitted += 1
         await started.release()
