@@ -50,13 +50,89 @@ jobs:
         env:
           SAGA_REFERENCE: ${{ github.workspace }}/.verification/wgpu
         run: python3 -B docs/tools/verify_docs.py
-  web-compile:
-    runs-on: macos-15
+  windows-native:
+    runs-on: windows-2025
+    env:
+      EXPECTED_SWIFT: '6.3.1'
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: compnerd/gha-setup-swift@5344b9655c9ca3242ac8b5bd769d018179b4056a # v0.2.3
+        with:
+          branch: swift-${{ env.EXPECTED_SWIFT }}-release
+          tag: ${{ env.EXPECTED_SWIFT }}-RELEASE
+      - name: Record actual compiler and enforce expected release
+        run: |
+          $version = swift --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version
+          if (-not ($version -like "Swift version $env:EXPECTED_SWIFT *")) { throw "Expected Swift $env:EXPECTED_SWIFT" }
+      - name: Build with strict concurrency
+        run: swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
+      - name: Typecheck public isolation and validated-IR contracts
+        run: |
+          $binPath = swift build --show-bin-path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify-swift-contracts.py --modules (Join-Path $binPath Modules)
+      - name: Test real contracts with a nonzero denominator
+        run: |
+          New-Item -ItemType Directory -Force .verification | Out-Null
+          swift test --no-parallel -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete 2>&1 | Tee-Object -FilePath .verification/swift-test.log -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check-swift-test-log.py .verification/swift-test.log
+  linux-native:
+    runs-on: ubuntu-24.04
+    env:
+      EXPECTED_SWIFT: '6.3.2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Import official Swift signing keys
+        shell: bash
+        run: curl --compressed --fail --silent --show-error --location --retry 3 https://swift.org/keys/all-keys.asc | gpg --batch --import
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9 # v3
+        with:
+          swift-version: ${{ env.EXPECTED_SWIFT }}
+      - name: Record actual compiler and enforce expected release
+        shell: bash
+        run: |
+          swift --version
+          swift --version | grep -F "version $EXPECTED_SWIFT "
+      - name: Install software Vulkan and a virtual X11 display
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers xauth xvfb
+          driver=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -n "$driver"
+          echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
+      - name: Build with strict concurrency
+        run: swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
+      - name: Typecheck public isolation and validated-IR contracts
+        run: python3 scripts/verify-swift-contracts.py --modules "$(swift build --show-bin-path)/Modules"
+      - name: Run Swift tests and require Vulkan readback
+        shell: bash
+        run: |
+          mkdir -p .verification
+          xvfb-run -a swift test --no-parallel -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete 2>&1 | tee .verification/swift-test.log
+          python3 scripts/check-swift-test-log.py .verification/swift-test.log
+          grep -F 'Test wgslComputeRunsThroughSpirvDeviceQueueAndVulkanReadback() passed' .verification/swift-test.log
+  web-compile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Import official Swift signing keys
+        run: |
+          set -o pipefail
+          curl --compressed --fail --silent --show-error --location --retry 3 https://swift.org/keys/all-keys.asc | gpg --batch --import
       - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9 # v3
         with:
           swift-version: '6.3.2'
