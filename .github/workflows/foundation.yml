@@ -57,6 +57,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Import official Swift signing keys
+        run: |
+          set -o pipefail
+          curl --compressed --fail --silent --show-error --location --retry 3 https://swift.org/keys/all-keys.asc | gpg --batch --import
       - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9 # v3
         with:
           swift-version: '6.3.2'
