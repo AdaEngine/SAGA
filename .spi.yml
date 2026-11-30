@@ -10,3 +10,5 @@ builder:
         - SAGATypes
         - SAGABackend
         - SAGAShaderIR
+    - platform: wasm
+      target: SAGAWebGPU
