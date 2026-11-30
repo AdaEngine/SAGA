@@ -121,7 +121,7 @@ private struct Packet {
 }
 
 private struct WebGPUHost: BrowserGPUPresentationHost, SamplerBackendDevice, TextureViewBackendDevice, QuerySetBackendDevice,
-                   BufferMappingBackendDevice, ExternalTextureBackendDevice {
+                   BufferMappingBackendDevice, ExternalTextureBackendDevice, PipelinedPresentationBackendDevice {
     let capabilities: DeviceCapabilities
     let supportsPresentation: Bool
     let transport: any BrowserTransport
@@ -400,6 +400,15 @@ private struct WebGPUHost: BrowserGPUPresentationHost, SamplerBackendDevice, Tex
         packet.add(owner)
         _ = try? await packet.send(using: transport)
     }
+    func present(
+        _ submission: Submission, source: ResourceID, surface: UInt32, onSubmitted _: @escaping @Sendable () -> Void
+    ) async throws {
+        guard surface == 0 else { throw GPUError.unsupported("Browser host has only its attached surface") }
+        // Admit the copy behind submitted render work, but do not release the next
+        // frame before the canvas copy and any capture have actually retired.
+        try await present(submission, source: source)
+    }
+
     func present(_ submission: Submission, source: ResourceID) async throws {
         guard supportsPresentation, submission.resources.contains(source) else {
             throw GPUError.validation("Missing browser surface or unpinned presentation source")
@@ -412,6 +421,18 @@ private struct WebGPUHost: BrowserGPUPresentationHost, SamplerBackendDevice, Tex
         _ = try await Packet(7).send(using: transport)
     }
     func submitCommands(_ submission: Submission, commands: [BufferCommand]) async throws -> [[UInt32]] {
+        try await submitCommands(submission, commands: commands, onSubmitted: nil)
+    }
+
+    func submitCommandList(
+        _ submission: Submission, list: CommandList, onSubmitted: @escaping @Sendable () -> Void
+    ) async throws -> [[UInt32]] {
+        try await submitCommands(submission, commands: list.expandedCommands(), onSubmitted: onSubmitted)
+    }
+
+    private func submitCommands(
+        _ submission: Submission, commands: [BufferCommand], onSubmitted: (@Sendable () -> Void)?
+    ) async throws -> [[UInt32]] {
         var packet = Packet(6)
         packet.add(UInt32(commands.count))
         for recorded in commands {
@@ -541,7 +562,7 @@ private struct WebGPUHost: BrowserGPUPresentationHost, SamplerBackendDevice, Tex
                 packet.bytes.append(contentsOf: source)
             }
         }
-        let result = try await sendSubmission(packet, submission: submission)
+        let result = try await sendSubmission(packet, submission: submission, onSubmitted: onSubmitted)
         var offset = 0
         func word() throws -> UInt32 {
             guard offset + 4 <= result.count else { throw GPUError.backendFailure("Truncated browser readback") }
@@ -563,8 +584,16 @@ private struct WebGPUHost: BrowserGPUPresentationHost, SamplerBackendDevice, Tex
         return reads
     }
 
-    private func sendSubmission(_ packet: Packet, submission: Submission) async throws -> [UInt8] {
-        if packet.bytes.count <= browserPacketLimit { return try await packet.send(using: transport) }
+    private func sendSubmission(
+        _ packet: Packet, submission: Submission, onSubmitted: (@Sendable () -> Void)?
+    ) async throws -> [UInt8] {
+        func execute(_ packet: Packet) async throws -> [UInt8] {
+            if let onSubmitted {
+                return try await transport.send(packet.bytes, onSubmitted: onSubmitted)
+            }
+            return try await packet.send(using: transport)
+        }
+        if packet.bytes.count <= browserPacketLimit { return try await execute(packet) }
         guard let owner = submission.resources.first?.device else {
             throw GPUError.validation("A staged browser submission requires a resource owner")
         }
@@ -580,9 +609,9 @@ private struct WebGPUHost: BrowserGPUPresentationHost, SamplerBackendDevice, Tex
                 _ = try await chunk.send(using: transport)
                 start += length
             }
-            var execute = Packet(24)
-            execute.add(key)
-            return try await execute.send(using: transport)
+            var execution = Packet(24)
+            execution.add(key)
+            return try await execute(execution)
         } catch {
             var discard = Packet(25)
             discard.add(key)

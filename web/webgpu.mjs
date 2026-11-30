@@ -20,6 +20,78 @@ export function indirectDrawHasCapacity({ indexed, vertices, instances, count })
     return (indexed || vertices > 0) && instances > 0 && count > 0;
 }
 
+export function groupSubmissionRetirements(queue, schedule, maximumGroupSize) {
+    let pending;
+    function flush(group, fence) {
+        if (pending !== group) return;
+        pending = undefined;
+        try {
+            group.resolve(fence ?? queue.onSubmittedWorkDone());
+        } catch (error) {
+            group.reject(error);
+        }
+    }
+    function include() {
+        if (!pending) {
+            const group = { size: 0 };
+            group.completion = new Promise((resolve, reject) => {
+                group.resolve = resolve;
+                group.reject = reject;
+            });
+            // A scope may still be resolving when the GPU fence fails.
+            group.completion.catch(() => {});
+            pending = group;
+            schedule(() => flush(group));
+        }
+        const group = pending;
+        if (++group.size >= maximumGroupSize) flush(group);
+        return group.completion;
+    }
+    return {
+        include,
+        followFence(fence) {
+            if (pending) flush(pending, fence);
+        },
+    };
+}
+
+function samePassView(a, b) {
+    return a.view === b.view && a.texture === b.texture && a.mipLevel === b.mipLevel;
+}
+
+function sameOptionalVector(a, b) {
+    return a === b || (a && b && a.length === b.length && a.every((v, i) => v === b[i]));
+}
+
+export function compatibleWebRenderDraws(a, b) {
+    if (b.type !== "render" || a.pipeline !== b.pipeline || a.indirect || b.indirect ||
+        a.timestampWrites || b.timestampWrites || a.occlusion || b.occlusion ||
+        a.unsafePassBindings || b.unsafePassBindings || a.immediates.length || b.immediates.length ||
+        !sameOptionalVector(a.viewport, b.viewport) || !sameOptionalVector(a.scissor, b.scissor) ||
+        a.vertexBuffers.length !== b.vertexBuffers.length ||
+        a.vertexBuffers.some((binding, i) => binding.slot !== b.vertexBuffers[i].slot) ||
+        a.bindings.size !== b.bindings.size || [...a.bindings.keys()].some(group => !b.bindings.has(group))) return false;
+    if (!a.count || !b.count || !a.instanceCount || !b.instanceCount || b.scissor?.slice(2).includes(0)) return false;
+    if (a.colors.length !== b.colors.length || a.colors.some((color, i) => {
+        const next = b.colors[i];
+        if (!color || !next) return color !== next;
+        return color.resolve || next.resolve || color.storeOp !== "store" ||
+            next.loadOp !== "load" || next.storeOp !== "store" ||
+            color.depthSlice !== next.depthSlice || !samePassView(color.target, next.target);
+    })) return false;
+    const x = a.depth, y = b.depth;
+    if (!x || !y) return x === y;
+    if (!samePassView(x, y) || x.stencilReference !== y.stencilReference) return false;
+    for (const aspect of ["depth", "stencil"]) {
+        if (x[aspect + "ReadOnly"] !== y[aspect + "ReadOnly"]) return false;
+        const load = aspect + "LoadOp", store = aspect + "StoreOp";
+        if (x[load] !== undefined || y[load] !== undefined || x[store] !== undefined || y[store] !== undefined) {
+            if (x[store] !== "store" || y[load] !== "load" || y[store] !== "store") return false;
+        }
+    }
+    return true;
+}
+
 export function webVertexBufferLayout(arrayStride, stepMode, attributes) {
     return attributes.length ? { arrayStride, stepMode, attributes } : null;
 }
@@ -367,7 +439,7 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
     }
 
     let errorScopeQueue = Promise.resolve();
-    async function withErrors(operation, discard = undefined) {
+    async function withErrors(operation, discard = undefined, onEncoded = undefined) {
         // Error scopes form a device-wide stack, so overlapping asynchronous
         // operations must not pop one another's scopes.
         const previous = errorScopeQueue;
@@ -382,7 +454,14 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
                 try {
                     result = await operation();
                 } finally {
-                    const errors = await Promise.all([device.popErrorScope(), device.popErrorScope(), device.popErrorScope()]);
+                    const pops = Promise.all([device.popErrorScope(), device.popErrorScope(), device.popErrorScope()]);
+                    if (onEncoded && result !== undefined) {
+                        // Once the pops have been issued, this packet's scopes no longer
+                        // occupy the device stack. Their results still belong to this packet.
+                        release();
+                        onEncoded();
+                    }
+                    const errors = await pops;
                     if (closed) throw Object.assign(new Error("WebGPU host closed"), { status: 3 });
                     if (lost) throw Object.assign(new Error(lost), { status: 3 });
                     const error = errors.find(Boolean);
@@ -494,8 +573,14 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
         return { binding, visibility, sampler: { type } };
     }
 
-    function bindResources(pass, pipeline, bindings) {
+    function bindResources(pass, pipeline, bindings, previousBindings) {
         for (const [group, resources] of bindings) {
+            const previous = previousBindings?.get(group);
+            if (previous?.length === resources.length && resources.every((entry, i) => {
+                const other = previous[i], a = entry.resource, b = other.resource;
+                return entry.binding === other.binding && entry.texture === other.texture &&
+                    (a === b || (a?.buffer && a.buffer === b?.buffer && a.offset === b.offset && a.size === b.size));
+            })) continue;
             const layout = pipeline.getBindGroupLayout(group);
             const entries = resources.map(entry => entry.texture
                 ? { binding: entry.binding, resource: entry.texture.createView() }
@@ -683,6 +768,8 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
         }
         packet.done();
         if (renderPipelines.has(id)) throw new Error("Duplicate WebGPU render pipeline");
+        const unsafePassBindings = [...groups.values()].some(entries => entries.some(entry =>
+            entry.buffer?.type === "storage" || entry.storageTexture || entry.externalTexture));
         await createPublished(renderPipelines, id, () => device.createRenderPipelineAsync({
             layout: groups.size || immediateSize ? pipelineLayout(groups, immediateSize) : "auto",
             depthStencil,
@@ -694,13 +781,13 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
                 entryPoint: fragment.entryPoint, module: device.createShaderModule({ code: fragment.code }),
                 targets,
             } : undefined,
-        }), pipeline => ({ pipeline, fetchLayouts }));
+        }), pipeline => ({ pipeline, fetchLayouts, unsafePassBindings }));
     }
 
     function decodeRender(packet, indexed, indirect) {
-        const { pipeline, fetchLayouts } = lookup(renderPipelines, packet.id());
+        const { pipeline, fetchLayouts, unsafePassBindings } = lookup(renderPipelines, packet.id());
         const immediates = packet.take(packet.word() * 4);
-        const render = { type: "render", pipeline, fetchLayouts, indirect, immediates };
+        const render = { type: "render", pipeline, fetchLayouts, unsafePassBindings, indirect, immediates };
         if (!indirect) {
             render.count = packet.word();
             render.firstVertex = packet.word();
@@ -980,7 +1067,10 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
         pass.end();
     }
 
-    async function submit(packet) {
+    const retirements = groupSubmissionRetirements(device.queue, callback => setTimeout(callback, 0), 8);
+    let inFlightGroupedPackets = 0;
+
+    async function submit(packet, onSubmitted) {
         const references = [];
         let commands;
         submissionLookups = references;
@@ -990,6 +1080,10 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
         } finally {
             submissionLookups = undefined;
         }
+        // Readback and immediate queue writes have their own ordering boundaries.
+        const canPipeline = typeof onSubmitted === "function" && commands.length > 0 &&
+            !commands.some(command => command.type === "read" || command.type === "writeTexture");
+        let retirement;
         const length = commands.reduce((size, command) => size + (command.type === "read" ? command.size + 4 : 0), 4);
         if (length > limit) throw Object.assign(new Error("WebGPU readback exceeds bridge limit"), { status: 1 });
         const reply = new Uint8Array(length);
@@ -1018,7 +1112,8 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
                     }
                 };
                 validateReferences();
-                for (const command of commands) {
+                for (let commandIndex = 0; commandIndex < commands.length; commandIndex++) {
+                    const command = commands[commandIndex];
                     switch (command.type) {
                     case "write": {
                         if (!command.bytes.length) break;
@@ -1094,34 +1189,46 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
                         const pass = getEncoder().beginRenderPass({ depthStencilAttachment, colorAttachments,
                             timestampWrites: empty ? undefined : timestampWrites, occlusionQuerySet: command.occlusion?.querySet });
                         pass.setPipeline(command.pipeline);
-                        pass.setBlendConstant(command.blendConstant);
                         if (command.immediates.length) pass.setImmediates(0, command.immediates);
                         if (depth?.stencilReference !== undefined) pass.setStencilReference(depth.stencilReference);
                         if (command.viewport) pass.setViewport(...command.viewport);
                         if (command.scissor) pass.setScissorRect(...command.scissor);
-                        bindResources(pass, command.pipeline, command.bindings);
-                        for (const binding of command.vertexBuffers) {
-                            pass.setVertexBuffer(binding.slot, binding.buffer, binding.offset);
-                        }
-                        if (command.occlusion) pass.beginOcclusionQuery(command.occlusion.index);
-                        if (indirect) {
-                            if (command.index) {
-                                const index = command.index;
-                                pass.setIndexBuffer(index.buffer, index.format, index.offset, index.size);
-                                pass.drawIndexedIndirect(indirect, 0);
-                            } else {
-                                pass.drawIndirect(indirect, 0);
+                        let draw = command, previousDraw;
+                        for (;;) {
+                            if (!sameOptionalVector(previousDraw?.blendConstant, draw.blendConstant)) {
+                                pass.setBlendConstant(draw.blendConstant);
                             }
-                        } else if (command.count && command.instanceCount) {
-                            if (command.index) {
-                                const { buffer, format, offset, size, first, baseVertex } = command.index;
-                                pass.setIndexBuffer(buffer, format, offset, size);
-                                pass.drawIndexed(command.count, command.instanceCount, first, baseVertex, command.firstInstance);
-                            } else {
-                                pass.draw(command.count, command.instanceCount, command.firstVertex, command.firstInstance);
+                            bindResources(pass, draw.pipeline, draw.bindings, previousDraw?.bindings);
+                            for (const [i, binding] of draw.vertexBuffers.entries()) {
+                                const previous = previousDraw?.vertexBuffers[i];
+                                if (previous?.buffer === binding.buffer && previous.offset === binding.offset) continue;
+                                pass.setVertexBuffer(binding.slot, binding.buffer, binding.offset);
                             }
+                            if (draw.occlusion) pass.beginOcclusionQuery(draw.occlusion.index);
+                            if (indirect) {
+                                if (draw.index) {
+                                    const index = draw.index;
+                                    pass.setIndexBuffer(index.buffer, index.format, index.offset, index.size);
+                                    pass.drawIndexedIndirect(indirect, 0);
+                                } else {
+                                    pass.drawIndirect(indirect, 0);
+                                }
+                            } else if (draw.count && draw.instanceCount) {
+                                if (draw.index) {
+                                    const { buffer, format, offset, size, first, baseVertex } = draw.index;
+                                    pass.setIndexBuffer(buffer, format, offset, size);
+                                    pass.drawIndexed(draw.count, draw.instanceCount, first, baseVertex, draw.firstInstance);
+                                } else {
+                                    pass.draw(draw.count, draw.instanceCount, draw.firstVertex, draw.firstInstance);
+                                }
+                            }
+                            if (draw.occlusion) pass.endOcclusionQuery();
+                            const next = commands[commandIndex + 1];
+                            if (!next || !compatibleWebRenderDraws(draw, next)) break;
+                            previousDraw = draw;
+                            draw = next;
+                            commandIndex++;
                         }
-                        if (command.occlusion) pass.endOcclusionQuery();
                         pass.end();
                         if (empty && timestampWrites?.endOfPassWriteIndex !== undefined) {
                             encodeTimestampMarker(getEncoder(), {
@@ -1205,16 +1312,29 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
                     }
                 }
                 flush();
+                if (canPipeline) {
+                    inFlightGroupedPackets++;
+                    retirement = retirements.include();
+                    return true;
+                }
                 await device.queue.onSubmittedWorkDone();
-            });
+            }, undefined, canPipeline ? () => {
+                if (inFlightGroupedPackets < 16) onSubmitted();
+            } : undefined);
+            if (retirement) await retirement;
             header.setUint32(0, readCount, true);
             return reply;
         } finally {
+            if (retirement) {
+                // Cleanup also waits when WebGPU validation rejects the submitted packet.
+                await retirement.catch(() => {});
+                inFlightGroupedPackets--;
+            }
             for (const buffer of staging) buffer.destroy();
         }
     }
 
-    async function handle(bytes) {
+    async function handle(bytes, onSubmitted) {
         if (closed) throw Object.assign(new Error("WebGPU host closed"), { status: 3 });
         const packet = new Reader(bytes);
         const operation = packet.word();
@@ -1302,7 +1422,7 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
         }
         case 6:
             submissions += 1;
-            return await submit(packet);
+            return await submit(packet, onSubmitted);
         case 7: packet.done(); await withErrors(() => device.queue.onSubmittedWorkDone()); break;
         case 8: {
             const id = packet.id();
@@ -1509,7 +1629,7 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
                 throw new Error("Incomplete staged browser submission");
             }
             submissions += 1;
-            return await submit(submission);
+            return await submit(submission, onSubmitted);
         }
         case 25: {
             const id = packet.id();
@@ -1605,7 +1725,11 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
                     encoder.copyTextureToBuffer({ texture: source }, { buffer: staging, bytesPerRow: stride }, [width, height]);
                 }
                 device.queue.submit([encoder.finish()]);
-                await device.queue.onSubmittedWorkDone();
+                const fence = device.queue.onSubmittedWorkDone();
+                // All pending command batches were submitted before this copy.
+                // The presentation fence retires both without a second GPU wait.
+                retirements.followFence(fence);
+                await fence;
             });
             configuredFormat = format;
             presentedFrames += 1;

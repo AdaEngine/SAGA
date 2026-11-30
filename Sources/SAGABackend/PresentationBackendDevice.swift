@@ -14,10 +14,18 @@ public protocol PresentationBackendDevice: RenderBackendDevice {
 
 /// Presentation submits to the same ordered native queue as pipelined command lists.
 public protocol PipelinedPresentationBackendDevice: PresentationBackendDevice, PipelinedCommandBackendDevice {
-    /// Signals admission after the copy and present enter the queue, then waits for retirement.
+    /// Forwarding backends can opt out when their underlying host only supports serial presentation.
+    var supportsPipelinedPresentation: Bool { get }
+
+    /// Returns after retirement. A backend may signal admission after the copy and
+    /// present enter the queue, or omit the callback to keep successors behind completion.
     func present(
         _ submission: Submission, source: ResourceID, surface: UInt32, onSubmitted: @escaping @Sendable () -> Void
     ) async throws
+}
+
+extension PipelinedPresentationBackendDevice {
+    public var supportsPipelinedPresentation: Bool { true }
 }
 
 extension PresentationBackendDevice {

@@ -786,7 +786,7 @@ public actor Device {
         } catch {
             let error = normalize(error); record(error); throw error
         }
-        if let pipelined = presentation as? any PipelinedPresentationBackendDevice {
+        if let pipelined = presentation as? any PipelinedPresentationBackendDevice, pipelined.supportsPipelinedPresentation {
             let (sequence, completion) = try enqueue([source], pipelines: true) { submission, submitted in
                 try await pipelined.present(submission, source: source, surface: surface, onSubmitted: submitted)
             }
