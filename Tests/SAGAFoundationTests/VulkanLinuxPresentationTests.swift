@@ -185,8 +185,13 @@ private final class WaylandSurface {
         _ = try await device.submitCommands([
             .render(pipeline: pipeline, target: frame, clear: .init(red: 0, green: 0, blue: 1, alpha: 1), vertexCount: 3)])
         try await device.present(frame).wait()
-        // The first swapchain is not a rebuild; presenting without an error is the evidence here.
-        #expect(await backend.presentationRebuildsForTesting() == 0)
+        #expect(await backend.presentationRebuildsForTesting() == 1)
+        let resized = try await device.createTexture(.init(width: 96, height: 80, format: .bgra8Unorm,
+                                                            usage: [.renderAttachment, .copySource]))
+        _ = try await device.submitCommands([
+            .render(pipeline: pipeline, target: resized, clear: .init(red: 0, green: 0, blue: 1, alpha: 1), vertexCount: 3)])
+        try await device.present(resized).wait()
+        #expect(await backend.presentationRebuildsForTesting() == 2)
         await device.close()
     } catch { await device.close(); throw error }
 }

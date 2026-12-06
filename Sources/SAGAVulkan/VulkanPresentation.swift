@@ -302,12 +302,18 @@ final class VulkanPresenter {
 
     /// Rebuilds the swapchain when the window size or the wanted color encoding changed. Returns false while the
     /// window has no drawable area, for example when minimized.
-    func prepare(native: VulkanNativeDevice, adapter: VulkanAdapter, srgb: Bool) throws -> Bool {
+    func prepare(native: VulkanNativeDevice, adapter: VulkanAdapter, srgb: Bool,
+                 sourceExtent: (width: UInt32, height: UInt32)) throws -> Bool {
         var capabilities = [UInt32](repeating: 0, count: 13)
         let queried = capabilities.withUnsafeMutableBytes { functions.getSurfaceCapabilities(adapter.physical, surface, $0.baseAddress!) }
         try vulkanCheck(queried, "surface capability query")
-        let current = (width: capabilities[2], height: capabilities[3])
-        guard current.width != 0, current.height != 0, current.width != UInt32.max else { return false }
+        var current = (width: capabilities[2], height: capabilities[3])
+        if case .wayland = target, current.width == UInt32.max, current.height == UInt32.max {
+            // Wayland leaves swapchain sizing to the client. A zero extent still means no drawable area.
+            current = (min(max(sourceExtent.width, capabilities[4]), capabilities[6]),
+                       min(max(sourceExtent.height, capabilities[5]), capabilities[7]))
+        }
+        guard current.width > 0, current.height > 0, current.width < UInt32.max, current.height < UInt32.max else { return false }
         if swapchain != 0, current == extent, srgb == wantSRGB { return true }
         let device = native.device
         try vulkanCheck(native.f.deviceWaitIdle(device), "wait for swapchain recreation")
@@ -488,12 +494,13 @@ extension VulkanDevice: PresentationBackendDevice {
         let f = native.f, device = native.device, queue = native.queue
         let functions = presenter.functions
         let isOnlySurface = extraPresenters.count == (self.presenter == nil ? 1 : 0)
+        let sourceExtent = texture.descriptor.mipExtent(0) ?? (width: texture.descriptor.width, height: texture.descriptor.height)
 
         var index: UInt32 = 0
         var acquire: UInt64 = 0
         var attempts = 0
         while true {
-            guard try presenter.prepare(native: native, adapter: adapter, srgb: srgb) else {
+            guard try presenter.prepare(native: native, adapter: adapter, srgb: srgb, sourceExtent: sourceExtent) else {
                 presenter.reportPresentationRetry(true)
                 return  // minimized
             }
@@ -523,7 +530,6 @@ extension VulkanDevice: PresentationBackendDevice {
         let acquiredSwapchain = presenter.swapchain
         let extent = presenter.extent
         let sourceImage = texture.image
-        let sourceExtent = texture.descriptor.mipExtent(0) ?? (width: texture.descriptor.width, height: texture.descriptor.height)
         var batch = PendingBatch()
         do {
             let commandBuffer = try acquireCommandBuffer(batch: &batch)
