@@ -393,6 +393,7 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
     let submissions = 0;
     let presentedFrames = 0;
     let nextCapture;
+    let pendingPresentations = 0;
     let configuredFormat;
     let ownsConfiguration = false;
     let closed = false;
@@ -1458,7 +1459,12 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
             const id = packet.id();
             const source = lookup(textures, id);
             packet.done();
-            await present(id, source);
+            pendingPresentations += 1;
+            try {
+                await present(id, source);
+            } finally {
+                pendingPresentations -= 1;
+            }
             break;
         }
         case 13: {
@@ -1678,6 +1684,19 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
         context = targetContext;
     }
 
+    // Deferred hosts may replace a canvas after its presentation work has retired.
+    function detachCanvas(target) {
+        if (closed || !deferCanvas || !context || target !== canvas || pendingPresentations !== 0) return false;
+        if (ownsConfiguration) context.unconfigure();
+        context = undefined;
+        canvas = undefined;
+        configuredFormat = undefined;
+        ownsConfiguration = false;
+        nextCapture?.reject(new Error("Browser presentation surface detached"));
+        nextCapture = undefined;
+        return true;
+    }
+
     function captureNextFrame({ signal } = {}) {
         if (closed || !context) return Promise.reject(new Error("No open browser presentation surface"));
         if (nextCapture) return Promise.reject(new Error("A browser frame capture is already pending"));
@@ -1816,12 +1835,13 @@ export async function openWebGPU(canvas, { deferCanvas = false } = {}) {
         unregisterVideoFrame: token => videoFrames.delete(token),
         handle,
         attachCanvas,
+        detachCanvas,
         captureNextFrame,
         metrics: () => ({
             submissions, remainingResources: buffers.size + textures.size + textureViews.size + samplers.size +
                 pipelines.size + renderPipelines.size + querySets.size + mappings.size + stagedSubmissions.size +
                 externalTextures.size + videoFrames.size,
-            presentedFrames, surfaceSize: presentedFrames > 0 ? [canvas.width, canvas.height] : null,
+            presentedFrames, surfaceSize: configuredFormat !== undefined ? [canvas.width, canvas.height] : null,
         }),
         close() {
             if (closed) return;

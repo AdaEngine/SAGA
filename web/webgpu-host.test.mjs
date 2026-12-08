@@ -30,6 +30,17 @@ test("deferred presentation can attach the engine canvas after opening the host"
         deferred.attachCanvas(canvas);
         assert.equal(calls, 1);
         assert.equal(deferred.metrics().surfaceSize, null);
+        const nextCanvas = { getContext: () => ({}) };
+        assert.equal(deferred.detachCanvas(nextCanvas), false);
+        assert.throws(() => deferred.attachCanvas(nextCanvas), /already has/);
+        const pending = assert.rejects(deferred.captureNextFrame(), /detached/);
+        assert.equal(deferred.detachCanvas(canvas), true);
+        await pending;
+        assert.equal(deferred.detachCanvas(canvas), false);
+        await assert.rejects(deferred.captureNextFrame(), /No open/);
+        deferred.attachCanvas(nextCanvas);
+        assert.equal(deferred.detachCanvas(canvas), false);
+        assert.equal(deferred.metrics().surfaceSize, null);
     } finally {
         headless.close();
         deferred.close();

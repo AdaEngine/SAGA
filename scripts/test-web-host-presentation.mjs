@@ -44,6 +44,23 @@ try {
             const capture = host.captureNextFrame({ signal: AbortSignal.timeout(5000) });
             await host.handle(packet(12));
             const frame = await capture;
+            const first = document.querySelector("canvas");
+            {
+                if (!host.detachCanvas(first)) throw new Error("Failed to detach retired canvas");
+                if (host.metrics().surfaceSize !== null) throw new Error("Detached surface still reports a size");
+                const replacement = document.createElement("canvas");
+                first.replaceWith(replacement);
+                host.attachCanvas(replacement);
+                if (host.detachCanvas(first)) throw new Error("Stale canvas detached the replacement");
+                const secondCapture = host.captureNextFrame({ signal: AbortSignal.timeout(5000) });
+                const presenting = host.handle(packet(12));
+                if (host.detachCanvas(replacement)) throw new Error("Detached a canvas while presenting");
+                await presenting;
+                const second = await secondCapture;
+                if (second.width !== frame.width || second.height !== frame.height || second.pixels.some((byte, i) => byte !== frame.pixels[i])) {
+                    throw new Error("Replacement canvas readback differs");
+                }
+            }
             const { compareFrames, frameFromPng, frameToPng } = await import("./golden.mjs");
             const roundtrip = await frameFromPng(await frameToPng(frame));
             const dark = { ...roundtrip, pixels: roundtrip.pixels.map((byte, i) => i % 4 === 3 ? byte : byte / 2) };
@@ -51,12 +68,12 @@ try {
                 match: compareFrames(frame, roundtrip).ok, rejectsDarkened: !compareFrames(frame, dark).ok, ...host.metrics() };
         } finally { host.close(); }
     });
-    assert.equal(result.presentedFrames, 1);
+    assert.equal(result.presentedFrames, 2);
     assert.deepEqual(result.surfaceSize, [2, 2]);
     assert.equal(result.width, 2);
     assert.equal(result.height, 2);
     assert.deepEqual(result.pixels, Array(4).fill([211, 13, 7, 255]).flat());
     assert.equal(result.match, true);
     assert.equal(result.rejectsDarkened, true);
-    console.log("Deferred canvas presented one frame; WebGPU readback returned all 16 expected bytes.");
+    console.log("Original and replacement canvases each presented one frame with identical WebGPU readback.");
 } finally { await browser.close(); }
