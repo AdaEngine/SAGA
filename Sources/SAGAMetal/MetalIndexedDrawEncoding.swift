@@ -56,7 +56,7 @@ extension MetalDevice {
               color.descriptor.dimension == .d2, color.descriptor.arrayLayerCount == 1,
               layer == nil || layer == 0,
               resolve == nil, store == .store,
-              pipeline.multiviewMask == nil, pipeline.storageTextures.isEmpty,
+              pipeline.multiviewMask == nil, pipeline.storageTextures.isEmpty, pipeline.accelerationStructureBindings.isEmpty,
               raster.rateMap == nil, !raster.hasEmptyScissor, immediates.isEmpty,
               let state = renderPipelines[pipeline.id], state.metalRenderTargetLayer == nil,
               canGroupIndexedAttachments(

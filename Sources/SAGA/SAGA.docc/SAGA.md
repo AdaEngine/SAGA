@@ -127,6 +127,12 @@ finished. Native Metal compute pipelines can bind a top-level structure to a WGS
 geometry culling, and terminate-on-first-hit flags as literals or dynamic
 values. Invalid flag combinations do not initialize the query. Vertex return is not supported. Browser WebGPU
 does not provide this native API.
+
+Check `renderRayQuery` separately before binding a top-level structure from an
+MSL fragment shader in a vertex/fragment render pipeline. Render commands supply
+these structures in their `textures` binding map. Metal keeps the referenced
+bottom-level structures resident for the draw.
+
 The compiler can also translate supported ray queries to HLSL and Vulkan GLSL;
 the GLSL output requires `GL_EXT_ray_query` and primitive-culling support.
 Vertex-position return in GLSL additionally requires

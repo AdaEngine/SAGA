@@ -51,7 +51,19 @@ extension MetalDevice {
                     throw GPUError.validation("Metal rate map cannot rasterize to the supplied attachments")
                 }
             }
-            if drawEnabled { try initializeBoundTextures(textures, on: commandBuffer, initialized: &initialized) }
+            var renderAcceleration: [(index: Int, build: MetalAccelerationStructureBuild)] = []
+            if drawEnabled {
+                let indices = state.fragmentAccelerationIndices
+                let boundTextures = indices.isEmpty ? textures : textures.filter { indices[$0.key] == nil }
+                try initializeBoundTextures(boundTextures, on: commandBuffer, initialized: &initialized)
+                for (slot, index) in indices {
+                    guard let id = textures[slot], let build = accelerationBuilds[id] ?? precedingAccelerationBuilds[id]
+                        ?? accelerationStructures[id]?.build else {
+                        throw GPUError.validation("Metal render draw references an unbuilt TLAS")
+                    }
+                    renderAcceleration.append((index, build.build))
+                }
+            }
             if rateBinding != nil {
                 // Initialize the entire allocation, including padding outside the physical rate-map region.
                 let attachments = [target, depth?.texture].compactMap { $0 } + additionalColors.values.map(\.texture)
@@ -112,6 +124,13 @@ extension MetalDevice {
                 bindRender(encoder, state: state, pipeline: pipeline, vertexBuffers: vertexBuffers, uniforms: uniforms,
                            storageBuffers: storageBuffers, vertexLengths: vertexLengths, fragmentLengths: fragmentLengths,
                            boundTextures: textures, samplerBindings: samplers, blendConstant: blendConstant, raster: raster)
+                for (index, build) in renderAcceleration {
+                    encoder.setFragmentAccelerationStructure(build.structure, bufferIndex: index)
+                    for dependency in build.dependencies {
+                        encoder.useResource(dependency.structure, usage: .read, stages: .fragment)
+                    }
+                    retainedAccelerationBuilds.append(build)
+                }
                 if let rateBinding, raster.viewport == nil {
                     let size = rateBinding.map.screenSize
                     encoder.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(size.width),

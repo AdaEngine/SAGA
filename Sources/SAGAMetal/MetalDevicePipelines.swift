@@ -180,6 +180,21 @@ extension MetalDevice {
               case .text(.msl, let vertexSource) = vertex.artifact else {
             throw GPUError.validation("Metal requires compiled MSL vertex and fragment stages")
         }
+        guard vertex.accelerationStructures.isEmpty else {
+            throw GPUError.unsupported("Metal vertex ray queries are unavailable")
+        }
+        var fragmentAccelerationIndices: [ComputeBindingSlot: Int] = [:]
+        var usedAccelerationIndices: Set<UInt32> = []
+        for binding in fragment?.accelerationStructures ?? [] {
+            try capabilities.require([.renderRayQuery])
+            let index = binding.flatBindingIndex
+            let slot = ComputeBindingSlot(group: binding.binding.group, binding: binding.binding.binding)
+            guard RenderStageArtifact.metalFragmentAccelerationBufferRange.contains(index),
+                  usedAccelerationIndices.insert(index).inserted, fragmentAccelerationIndices[slot] == nil else {
+                throw GPUError.validation("Invalid Metal fragment acceleration structure binding layout")
+            }
+            fragmentAccelerationIndices[slot] = Int(index)
+        }
         let fragmentSource: String?
         if let fragment {
             guard fragment.stage == .fragment, case .text(.msl, let source) = fragment.artifact else {
@@ -422,7 +437,8 @@ extension MetalDevice {
                 descriptor.vertexDescriptor = vertexDescriptor
             }
             let state = try native.makeRenderPipelineState(descriptor: descriptor)
-            renderPipelines[pipeline.id] = RenderState(pipeline: state, depth: depth, writesDepth: fragment?.writesDepth == true,
+            renderPipelines[pipeline.id] = RenderState(fragmentAccelerationIndices: fragmentAccelerationIndices,
+                                                       pipeline: state, depth: depth, writesDepth: fragment?.writesDepth == true,
                                                        usesVertexPulling: vertex.usesMetalVertexPulling,
                                                        vertexRuntimeLengths: try runtimeLengthRequirements(vertex.storageBindings),
                                                        fragmentRuntimeLengths: try runtimeLengthRequirements(fragment?.storageBindings ?? []),
@@ -449,6 +465,9 @@ extension MetalDevice {
         #if canImport(Metal)
         guard #available(macOS 13, iOS 16, *), capabilities.features.contains(.meshShaders) else {
             throw GPUError.unsupported("Metal mesh shaders are unavailable")
+        }
+        guard fragment.accelerationStructures.isEmpty else {
+            throw GPUError.unsupported("Metal mesh pipelines do not support fragment ray queries")
         }
         let threadgroupMemoryLimit = UInt64(native.maxThreadgroupMemoryLength)
         guard mesh.workgroupStorageByteSize <= threadgroupMemoryLimit,

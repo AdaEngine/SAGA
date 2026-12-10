@@ -28,6 +28,8 @@ public enum GPUFeature: String, Sendable, Hashable, CaseIterable {
     case multiview, selectiveMultiview, multisampleArray, vertexWritableStorage
     case rasterizationRateMap
     case memoryDecorationCoherent, shaderDebugPrintf, cooperativeMatrix, rayQuery, meshShaders
+    /// Metal acceleration structures can be used by fragment shaders in ordinary render pipelines.
+    case renderRayQuery
     case addressModeClampToBorder, polygonModeLine, polygonModePoint, multiDrawIndirect, multiDrawIndirectCount
 }
 
