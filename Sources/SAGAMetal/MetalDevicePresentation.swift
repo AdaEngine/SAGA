@@ -76,7 +76,7 @@ extension MetalDevice {
         encoder.endEncoding()
         commands.present(drawable)
         try await commit(Batch(commandBuffer: commands, buffers: [], pipelines: [], textures: [texture.native],
-                               samplers: [], renderPipelines: [.init(pipeline: pipeline, depth: nil, writesDepth: false,
+                               samplers: [], renderPipelines: [.init(fragmentAccelerationIndices: [:], pipeline: pipeline, depth: nil, writesDepth: false,
                                                        usesVertexPulling: false, vertexRuntimeLengths: [], fragmentRuntimeLengths: [],
                                                        vertexExternalTextures: [], fragmentExternalTextures: [],
                                                        fragmentTextureAtomicGuardBufferIndex: nil,

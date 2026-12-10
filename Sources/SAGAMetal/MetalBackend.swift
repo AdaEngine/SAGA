@@ -115,6 +115,7 @@ public final class MetalDevice: ComputeAccelerationStructureBackendDevice, Prese
         var groupingStats: GroupingStats?
     }
     struct RenderState {
+        let fragmentAccelerationIndices: [ComputeBindingSlot: Int]
         let pipeline: any MTLRenderPipelineState
         let depth: (any MTLDepthStencilState)?
         let writesDepth: Bool
@@ -277,6 +278,7 @@ public final class MetalDevice: ComputeAccelerationStructureBackendDevice, Prese
                                          .shaderEarlyDepthTest, .linearIndexing, .subgroupUniformity]
         if #available(macOS 13, iOS 16, *), native.supportsFamily(.metal3) { features.insert(.meshShaders) }
         if native.supportsRaytracing { features.insert(.rayQuery) }
+        if native.supportsRaytracingFromRender { features.insert(.renderRayQuery) }
         if supportsShaderLogging { features.insert(.shaderDebugPrintf) }
         var maxMultiviewViewCount: UInt32 = 1
         while maxMultiviewViewCount < 32 && native.supportsVertexAmplificationCount(Int(maxMultiviewViewCount * 2)) {

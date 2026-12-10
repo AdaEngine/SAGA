@@ -162,7 +162,8 @@ package struct RenderCodeGenerator {
         }
         let activeStorageBuffers = active.filter(isStorageBuffer)
         let activeUniforms = active.filter { $0.space == .uniform }
-        let allowsStructures = format == .hlsl || format == .glsl
+        let metalFragment = format == .msl && !vertex
+        let allowsStructures = format == .hlsl || format == .glsl || metalFragment
         let activeHandles = try handleResourceGlobals(active, module: module, bindingArrayLengths: bindingArrayLengths,
                                                       allowAccelerationStructures: allowsStructures, allowVertexReturn: format == .glsl)
         if webGPU {
@@ -334,13 +335,23 @@ package struct RenderCodeGenerator {
                 parametersIndex: flatUniforms[binding].map { ComputeShaderArtifact.uniformBindingBase + $0 })
         }
         let usedExternalTextures = externalTextures.compactMap { $0 }
-        // Ray queries in render stages read acceleration structures; Metal render pipelines cannot bind them.
+        let metalAccelerationRange = RenderStageArtifact.metalFragmentAccelerationBufferRange
+        let metalAccelerationSlots = metalFragment ? try flatResourceBindingIndices(
+            activeHandles.accelerationStructures, capacity: UInt32(metalAccelerationRange.count)) : [:]
+        let metalAccelerationType = "metal::raytracing::instance_acceleration_structure"
         var accelerationBindings: [Int: (name: String, binding: IRResourceBinding, reflection: ComputeShaderArtifact.AccelerationStructureBinding)] = [:]
         for (index, global) in globals.enumerated() {
             guard reachable.contains(index), global.space == .handle, let binding = global.binding,
                   case .accelerationStructure = try module.types.value(for: global.type).kind else { continue }
-            guard format == .hlsl || format == .glsl else { throw unsupported("render stage acceleration structure binding") }
-            accelerationBindings[index] = ("saga_acceleration_\(index)", binding, .init(binding: binding, flatBindingIndex: binding.binding))
+            let slot: UInt32
+            if metalFragment {
+                guard let flat = metalAccelerationSlots[binding] else { throw unsupported("Metal fragment acceleration structure binding") }
+                slot = metalAccelerationRange.lowerBound + flat
+            } else {
+                guard allowsStructures else { throw unsupported("render stage acceleration structure binding") }
+                slot = binding.binding
+            }
+            accelerationBindings[index] = ("saga_acceleration_\(index)", binding, .init(binding: binding, flatBindingIndex: slot))
         }
         let usesRayTracing = !accelerationBindings.isEmpty
         let usedUniforms = uniforms.compactMap { $0 }
@@ -449,6 +460,12 @@ package struct RenderCodeGenerator {
         parameters += usedStorageTextures.flatMap(\.parameters)
         parameters += usedSamplers.flatMap(\.parameters)
         parameters += usedExternalTextures.flatMap(\.parameters)
+        if metalFragment {
+            for index in accelerationBindings.keys.sorted() {
+                let binding = accelerationBindings[index]!
+                parameters.append("\(metalAccelerationType) \(binding.name) [[buffer(\(binding.reflection.flatBindingIndex))]]")
+            }
+        }
         if let metalAtomicWriteGuard {
             let slot = RenderStageArtifact.metalTextureAtomicGuardSlot
             parameters.append("\(metalAtomicWriteGuard.type) \(metalAtomicWriteGuard.name) [[buffer(\(slot))]]")
@@ -473,6 +490,7 @@ package struct RenderCodeGenerator {
             let field = vertex ? "position [[position\(invariantPosition ? ", invariant" : "")]]" :
                 "\(member) [[\(directBinding)]]"
             declarations = ["#include <metal_stdlib>", "using namespace metal;"]
+            if usesRayTracing { declarations.append("#include <metal_raytracing>") }
             if returnsVoid {
                 let mask = RenderStageArtifact.metalPipelineSampleMaskMacro
                 declarations += ["#ifdef \(mask)", "struct \(output) {", Self.metalPipelineMaskField, "};", "#endif"]
@@ -711,7 +729,7 @@ package struct RenderCodeGenerator {
         declarations += usedStorageBuffers.flatMap(\.declarations)
         declarations += usedStorageTextures.flatMap(\.declarations) + usedSamplers.flatMap(\.declarations)
         declarations += usedExternalTextures.flatMap(\.declarations)
-        for index in accelerationBindings.keys.sorted() {
+        for index in accelerationBindings.keys.sorted() where !metalFragment {
             let entry = accelerationBindings[index]!
             declarations.append(format == .hlsl
                 ? "RaytracingAccelerationStructure \(entry.name) : register(t\(entry.binding.binding), space\(entry.binding.group));"
@@ -734,6 +752,7 @@ package struct RenderCodeGenerator {
             try helpers.bindMetalStorage(globals.indices.map {
                 if let immediate, immediate.index == $0 { return immediate.captures }
                 if let external = externalTextures[$0] { return external.captures }
+                if let structure = accelerationBindings[$0] { return [.init(type: metalAccelerationType, name: structure.name)] }
                 return storageBuffers[$0]?.captures ?? uniforms[$0]?.captures ?? textures[$0]?.captures ?? storageTextures[$0]?.captures ??
                     samplers[$0]?.captures ?? privateBindings.captures[$0] ?? []
             })

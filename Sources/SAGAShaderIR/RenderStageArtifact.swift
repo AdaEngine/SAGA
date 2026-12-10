@@ -74,6 +74,8 @@ public struct RenderStageArtifact: Sendable, Equatable {
     // Slot zero can be a vertex stream and is also reserved for fragment viewport depth.
     package static let metalVertexImmediateBufferIndex = metalTextureAtomicGuardSlot
     package static let metalFragmentImmediateBufferIndex: UInt32 = 1
+    package static let metalFragmentAccelerationBufferBase = metalFragmentImmediateBufferIndex + 1
+    package static let metalFragmentAccelerationBufferRange = metalFragmentAccelerationBufferBase..<ComputeShaderArtifact.uniformBindingBase
     /// Metal fragment buffer containing the zero-valued driver workaround guard.
     public let metalTextureAtomicGuardBufferIndex: UInt32?
     public let writesSampleMask: Bool
