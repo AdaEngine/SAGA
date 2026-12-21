@@ -58,21 +58,33 @@ struct MetalIndexValidator {
     ) throws -> any MTLBuffer {
         guard let encoder = commands.makeComputeCommandEncoder() else { throw GPUError.outOfMemory }
         defer { encoder.endEncoding() }
-        return try encode(on: encoder, device: device, indices: indices, format: format, byteOffset: byteOffset,
-                          draw: draw, maximumVertex: maximumVertex, primitiveRestart: primitiveRestart)
+        let arguments = try makeArguments(device: device, count: 1)
+        encode(on: encoder, arguments: arguments, argumentOffset: 0, indices: indices, format: format,
+               byteOffset: byteOffset, draw: draw, maximumVertex: maximumVertex, primitiveRestart: primitiveRestart)
+        return arguments
     }
 
-    /// Records independent index checks in an encoder shared by one ordered draw group.
+    // One disjoint native argument record per draw. Each validator can cancel only its own draw.
+    static let argumentStride = MemoryLayout<MTLDrawIndexedPrimitivesIndirectArguments>.stride
+
+    func makeArguments(device: any MTLDevice, count: Int) throws -> any MTLBuffer {
+        let (size, overflow) = count.multipliedReportingOverflow(by: Self.argumentStride)
+        guard !overflow, size > 0, size <= device.maxBufferLength,
+              let buffer = device.makeBuffer(length: size, options: .storageModeShared) else {
+            throw GPUError.outOfMemory
+        }
+        return buffer
+    }
+
     func encode(
-        on encoder: any MTLComputeCommandEncoder, device: any MTLDevice,
+        on encoder: any MTLComputeCommandEncoder, arguments: any MTLBuffer, argumentOffset: Int,
         indices: any MTLBuffer, format: IndexFormat, byteOffset: Int,
         draw: IndexedDraw, maximumVertex: UInt32, primitiveRestart: Bool
-    ) throws -> any MTLBuffer {
-        var args = MTLDrawIndexedPrimitivesIndirectArguments(
+    ) {
+        let args = MTLDrawIndexedPrimitivesIndirectArguments(
             indexCount: draw.indexCount, instanceCount: draw.instances.count, indexStart: 0,
             baseVertex: draw.baseVertex, baseInstance: draw.instances.first)
-        guard let indirect = device.makeBuffer(bytes: &args, length: MemoryLayout.size(ofValue: args),
-                                              options: .storageModeShared) else { throw GPUError.outOfMemory }
+        arguments.contents().storeBytes(of: args, toByteOffset: argumentOffset, as: MTLDrawIndexedPrimitivesIndirectArguments.self)
         let pipeline = format == .uint16 ? uint16 : uint32
         let alignedOffset = byteOffset & ~3
         var bounds = SIMD4<UInt32>(draw.indexCount, UInt32(byteOffset - alignedOffset) / format.byteSize,
@@ -80,7 +92,7 @@ struct MetalIndexValidator {
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(indices, offset: alignedOffset, index: 0)
         // The first word in the native indirect structure is its index count.
-        encoder.setBuffer(indirect, offset: 0, index: 1)
+        encoder.setBuffer(arguments, offset: argumentOffset, index: 1)
         encoder.setBytes(&bounds, length: MemoryLayout.size(ofValue: bounds), index: 2)
         var restart: UInt32 = primitiveRestart ? 1 : 0
         encoder.setBytes(&restart, length: MemoryLayout.size(ofValue: restart), index: 3)
@@ -88,7 +100,6 @@ struct MetalIndexValidator {
         let groups = (Int(draw.indexCount) + width - 1) / width
         encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
-        return indirect
     }
 }
 #endif
