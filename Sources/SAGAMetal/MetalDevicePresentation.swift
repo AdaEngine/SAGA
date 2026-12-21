@@ -8,7 +8,20 @@ import Metal
 import QuartzCore
 #endif
 
-extension MetalDevice {
+extension MetalDevice: PipelinedPresentationBackendDevice {
+    public func present(
+        _ submission: Submission, source: ResourceID, surface: UInt32, onSubmitted: @escaping @Sendable () -> Void
+    ) async throws {
+        #if canImport(Metal) && canImport(QuartzCore)
+        // Later command lists may enter the same ordered Metal queue after commit.
+        // Another present must wait until the current drawable has retired.
+        while presentingSurface != nil {
+            await withCheckedContinuation { pendingPresents.append($0) }
+        }
+        #endif
+        try await encodePresent(submission, source: source, surface: surface, callback: onSubmitted)
+    }
+
     public func present(_ submission: Submission, source: ResourceID) async throws {
         try await present(submission, source: source, surface: 0)
     }
@@ -37,6 +50,10 @@ extension MetalDevice {
     #endif
 
     public func present(_ submission: Submission, source: ResourceID, surface id: UInt32) async throws {
+        try await encodePresent(submission, source: source, surface: id, callback: nil)
+    }
+
+    private func encodePresent(_ submission: Submission, source: ResourceID, surface id: UInt32, callback: (@Sendable () -> Void)?) async throws {
         try requireActive()
         #if canImport(Metal) && canImport(QuartzCore)
         guard let surface = surfaces[id] else { throw GPUError.unsupported("Metal backend does not have the requested surface") }
@@ -53,6 +70,9 @@ extension MetalDevice {
             presentingSurface = nil
             surfaceRetirement?.resume()
             surfaceRetirement = nil
+            let waiters = pendingPresents
+            pendingPresents.removeAll()
+            for waiter in waiters { waiter.resume() }
         }
         let pipeline: any MTLRenderPipelineState
         if let surfacePipeline {
@@ -81,7 +101,7 @@ extension MetalDevice {
                                                        vertexExternalTextures: [], fragmentExternalTextures: [],
                                                        fragmentTextureAtomicGuardBufferIndex: nil,
                                                        vertexImmediateBufferIndex: nil, fragmentImmediateBufferIndex: nil)],
-                               drawable: drawable), initialized: initialized)
+                               drawable: drawable), initialized: initialized, onSubmitted: callback)
         #else
         throw GPUError.unsupported("Metal presentation is unavailable")
         #endif

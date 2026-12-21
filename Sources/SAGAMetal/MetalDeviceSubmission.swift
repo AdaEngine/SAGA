@@ -11,17 +11,31 @@ import QuartzCore
 import Darwin
 #endif
 
-extension MetalDevice {
+extension MetalDevice: PipelinedCommandBackendDevice {
+    public func submitCommandList(
+        _ submission: Submission, list: CommandList, onSubmitted: @escaping @Sendable () -> Void
+    ) async throws -> [[UInt32]] {
+        try await submitCommands(submission, commands: list.expandedCommands(), onSubmitted: onSubmitted)
+    }
+
     public func submit(_ submission: Submission) async throws {
         _ = try await submitCommands(submission, commands: [])
     }
 
     public func submitCommands(_ submission: Submission, commands: [BufferCommand]) async throws -> [[UInt32]] {
+        try await submitCommands(submission, commands: commands, onSubmitted: nil)
+    }
+
+    private func submitCommands(
+        _ submission: Submission, commands: [BufferCommand], onSubmitted: (@Sendable () -> Void)?
+    ) async throws -> [[UInt32]] {
         try requireActive()
         #if canImport(Metal)
-        // The device tail orders CPU uploads after earlier uses of these buffers.
+        // A CPU memcpy would race queued GPU reads. Use ordered blits while
+        // earlier commands are in flight, even for an upload-only list.
         if submission.commandsValidated, inFlight.isEmpty,
            try applySharedUploads(commands, resources: submission.resources) {
+            onSubmitted?()
             return []
         }
 
@@ -120,16 +134,22 @@ extension MetalDevice {
             encoded.append((batch, reads, initialized, writtenQueries))
         }
         var snapshots: [[UInt32]] = []
-        for item in encoded {
+        // Counter samples require retirement before later lists can consume them.
+        // Allow small upload lists alongside render passes, up to 32 batches.
+        // Use the completion timeout so a lost GPU cannot strand an admission waiter.
+        let overlap = queryDescriptors.isEmpty && inFlight.count < 31
+        for (index, item) in encoded.enumerated() {
             if let stats = item.batch.groupingStats {
                 print("SAGA-ENC\t\(submission.sequence)\t\(stats.cpu)\t\(stats.indexedDraws)\t\(stats.renderEncoders)\t\(stats.indexEncoders)\t\(stats.groups)\t\(stats.groupedDraws)")
             }
             try await commit(item.batch, initialized: item.initialized, writtenQueries: item.written,
-                             traceSequence: Self.traceGrouping ? submission.sequence : nil)
+                             traceSequence: Self.traceGrouping ? submission.sequence : nil,
+                             onSubmitted: overlap && index == encoded.count - 1 ? onSubmitted : nil)
             snapshots += item.reads.map { buffer, count in
                 Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt32.self), count: count))
             }
         }
+        if !overlap || encoded.isEmpty { onSubmitted?() }
         return snapshots
         #else
         throw GPUError.adapterUnavailable
@@ -186,7 +206,8 @@ extension MetalDevice {
     }
 
     func commit(_ batch: Batch, initialized: [ResourceID: Set<TextureSubresource>],
-                        writtenQueries: [ResourceID: Set<UInt32>] = [:], traceSequence: UInt64? = nil) async throws {
+                writtenQueries: [ResourceID: Set<UInt32>] = [:], traceSequence: UInt64? = nil,
+                onSubmitted: (@Sendable () -> Void)? = nil) async throws {
         guard nextBatch < UInt64.max else { throw GPUError.outOfMemory }
         nextBatch += 1
         let serial = nextBatch
@@ -217,6 +238,9 @@ extension MetalDevice {
         }
         for (id, levels) in initialized { textures[id]?.initializedSubresources.formUnion(levels) }
         for (id, indices) in writtenQueries { querySets[id]?.written.formUnion(indices) }
+        // Publish the queue position only once resource initialization is visible.
+        // The ticket and its retained objects still wait for GPU retirement.
+        onSubmitted?()
         do {
             try await completion.wait(timeout: timeout)
         }

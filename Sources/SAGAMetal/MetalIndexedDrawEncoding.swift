@@ -39,7 +39,8 @@ extension MetalDevice {
             case (let initial?, let next?):
                 // A clear in any aspect starts a new encoder, even on the same allocation.
                 return initial.texture == next.texture && initial.mipLevel == next.mipLevel
-                    && next.loadAction == .load && next.stencil?.loadAction == .load
+                    && next.loadAction == .load
+                    && (initial.stencil == nil ? next.stencil == nil : next.stencil?.loadAction == .load)
             default:
                 return false
             }
@@ -93,15 +94,19 @@ extension MetalDevice {
         guard eligibility?.allows(depthStencil: depth != nil, multipleColorAttachments: !additionalColors.isEmpty) == true
         else { return false }
         if !additionalColors.isEmpty {
-            guard depth != nil,
-                  color.descriptor.format == .rgba16Float, pipeline.depthState?.writeEnabled == true,
-                  additionalColors[1] != nil, additionalColors[2] != nil, additionalColors[3] != nil,
+            // The producer opts in per draw. bindRender restores blend and depth state
+            // in draw order, including for blended draws that only test depth.
+            let motion = additionalColors.count == 1 && additionalColors[1] != nil
+                && depth.flatMap { textures[$0.texture] }?.descriptor.format == .depth32Float
+            let geometry = additionalColors[1] != nil && additionalColors[2] != nil && additionalColors[3] != nil
+            guard depth != nil, color.descriptor.format == .rgba16Float, motion || geometry,
                   Set(pipeline.additionalColorTargets.keys) == Set(additionalColors.keys),
                   additionalColors.allSatisfy({ location, attachment in
-                      guard (1...5).contains(location), let texture = textures[attachment.texture],
-                            pipeline.additionalColorTargets[location]?.colorState.blend == nil else { return false }
+                      guard (1...5).contains(location), let texture = textures[attachment.texture] else { return false }
                       let format = texture.descriptor.format
-                      return (format == .rgba16Float || (location >= 4 && format == .rgba8Unorm))
+                      let supported = motion ? format == .bgra8Unorm
+                          : format == .rgba16Float || (location >= 4 && format == .rgba8Unorm)
+                      return supported
                           && texture.descriptor.dimension == .d2 && texture.descriptor.arrayLayerCount == 1
                           && texture.descriptor.sampleCount == 1 && attachment.storeAction == .store
                           && attachment.resolve == nil && (attachment.depthSlice ?? 0) == 0
@@ -116,15 +121,21 @@ extension MetalDevice {
         let supportedDepthColor = color.descriptor.format == .r32Float || color.descriptor.format == .rgba32Float
         guard !additionalColors.isEmpty || supportedDepthColor,
               let attachment = textures[depth.texture],
-              attachment.descriptor.format == .depth24PlusStencil8 || attachment.descriptor.format == .depth32FloatStencil8,
               attachment.descriptor.sampleCount == 1,
               attachment.descriptor.dimension == .d2, attachment.descriptor.arrayLayerCount == 1,
               depth.storeAction == .store, depth.loadAction != .readOnly, depth.loadAction != .unused,
-              let stencil = depth.stencil, stencil.storeAction == .store, stencil.loadAction != .readOnly,
               let depthState = pipeline.depthState, depthState.bias == .init(), depthState.stencil == nil,
               state.depth != nil
         else { return false }
-        return true
+        switch attachment.descriptor.format {
+        case .depth32Float:
+            return !additionalColors.isEmpty && depth.stencil == nil
+        case .depth24PlusStencil8, .depth32FloatStencil8:
+            guard let stencil = depth.stencil else { return false }
+            return stencil.storeAction == .store && stencil.loadAction != .readOnly
+        default:
+            return false
+        }
     }
 
     func encodeIndexedColorGroup(
@@ -140,8 +151,9 @@ extension MetalDevice {
                                         on: command, initialized: &initialized)
         if indexValidator == nil { indexValidator = try MetalIndexValidator(device: native) }
         guard let validator = indexValidator else { throw GPUError.backendFailure("No Metal index validator") }
-        let prepared = try validateIndexedColorGroup(draws, validator: validator, on: command)
-        retained.append(contentsOf: prepared.map(\.arguments))
+        let arguments = try validator.makeArguments(device: native, count: draws.count)
+        let prepared = try validateIndexedColorGroup(draws, validator: validator, arguments: arguments, on: command)
+        retained.append(arguments)
 
         let color = nativeTexture(first.target)
         let clear = first.load.clearColor.map { MTLClearColor(red: $0.red, green: $0.green, blue: $0.blue, alpha: $0.alpha) }
@@ -163,7 +175,7 @@ extension MetalDevice {
             if let stencil = draw.depth?.stencil { encoder.setStencilReferenceValue(stencil.reference & 0xff) }
             encoder.drawIndexedPrimitives(type: draw.pipeline.primitive.topology.metal.type, indexType: draw.index.format.metal,
                                           indexBuffer: prepared.indices, indexBufferOffset: prepared.offset,
-                                          indirectBuffer: prepared.arguments, indirectBufferOffset: 0)
+                                          indirectBuffer: arguments, indirectBufferOffset: prepared.argumentOffset)
             pipelines.append(draw.state)
         }
         markRenderedAttachments(target: first.target, level: first.level, depthSlice: nil, depth: first.depth, resolve: nil,
@@ -171,19 +183,21 @@ extension MetalDevice {
     }
 
     private func validateIndexedColorGroup(
-        _ draws: ArraySlice<IndexedColorDraw>, validator: MetalIndexValidator, on command: any MTLCommandBuffer
-    ) throws -> [(indices: any MTLBuffer, offset: Int, arguments: any MTLBuffer)] {
+        _ draws: ArraySlice<IndexedColorDraw>, validator: MetalIndexValidator, arguments: any MTLBuffer,
+        on command: any MTLCommandBuffer
+    ) throws -> [(indices: any MTLBuffer, offset: Int, argumentOffset: Int)] {
         guard let encoder = command.makeComputeCommandEncoder() else { throw GPUError.outOfMemory }
         defer { encoder.endEncoding() }
-        return try draws.map { draw in
+        return try draws.enumerated().map { slot, draw in
             guard let indices = buffers[draw.index.buffer]?.native else {
                 throw GPUError.validation("Metal draw group names an unknown index buffer")
             }
             let offset = Int(draw.index.offset + UInt64(draw.draw.firstIndex) * UInt64(draw.index.format.byteSize))
-            let arguments = try validator.encode(on: encoder, device: native, indices: indices, format: draw.index.format,
-                                                 byteOffset: offset, draw: draw.draw, maximumVertex: draw.maximumVertex,
-                                                 primitiveRestart: draw.pipeline.primitive.topology.isStrip)
-            return (indices, offset, arguments)
+            let argumentOffset = slot * MetalIndexValidator.argumentStride
+            validator.encode(on: encoder, arguments: arguments, argumentOffset: argumentOffset,
+                             indices: indices, format: draw.index.format, byteOffset: offset, draw: draw.draw,
+                             maximumVertex: draw.maximumVertex, primitiveRestart: draw.pipeline.primitive.topology.isStrip)
+            return (indices, offset, argumentOffset)
         }
     }
 }
