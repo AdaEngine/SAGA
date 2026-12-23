@@ -377,7 +377,7 @@
       "reason": "System Vulkan entry points resolved at runtime and cast to typed C ABI, per add-vulkan-and-direct3d-native-backends ADR; not a shader compiler bridge."
     },
     "Sources/SAGAVulkan/VulkanPresentation.swift": {
-      "sha256": "7fa6239e42a68f3c6f0f0d4638fc011953dd069ca69ada5206cbe5178e833d80",
+      "sha256": "293e6910cfbc87cc9d3ec57893eb17ab13eab40056be5572727ce4de68532ffd",
       "patterns": [
         "unsafeBitCast\\b"
       ],
@@ -434,7 +434,7 @@
       "reason": "Windows-only test window owned by a dedicated Thread and coordinated with semaphores; unchecked handle wrapper is not linked into runtime products."
     },
     "Tests/SAGAFoundationTests/VulkanLinuxPresentationTests.swift": {
-      "sha256": "c5b2252640958b85cc7d32c29e92bbfdfe3df5554baf3a884d2a5103a169399f",
+      "sha256": "a144640abc3c4a219449a4506b9c43b99e70706443c963eace6ee6f6b18bc18a",
       "patterns": [
         "unsafeBitCast\\b",
         "\\bdlopen\\b",
