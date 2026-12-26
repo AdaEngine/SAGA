@@ -83,12 +83,10 @@ extension VulkanDevice {
         do {
             try submitBatch(&recording.batch)
         } catch {
-            if case GPUError.deviceLost = error { terminal = true }
-            pendingDispatchRecording = nil
-            releaseBatch(recording.batch)
+            failedSubmission(recording.batch, error: error, recording: true)
             throw error
         }
-        try await waitForBatch(recording.batch)
+        try await waitForBatch(recording.batch, recording: true)
         finishDispatchRecording(recording)
     }
 
@@ -133,9 +131,12 @@ extension VulkanDevice {
         try withUnsafePointer(to: &commandBuffer) { buffer in
             submit.pCommandBuffers = buffer
             func submitToQueue() throws {
-                try vulkanCheck(withUnsafePointer(to: &submit) {
+                let result = withUnsafePointer(to: &submit) {
                     f.queueSubmit(native.queue, 1, UnsafeRawPointer($0), fence)
-                }, "queue submission")
+                }
+                // A lost-device result at vkQueueSubmit can still leave this command buffer pending.
+                batch.lostDuringQueueSubmit = result == VK.deviceLost
+                try vulkanCheck(result, "queue submission")
             }
             if waitSemaphore == 0, signalSemaphore == 0 {
                 try submitToQueue()
@@ -160,15 +161,16 @@ extension VulkanDevice {
         }
     }
 
-    func waitForBatch(_ batch: PendingBatch) async throws {
+    func waitForBatch(_ batch: PendingBatch, pipelined: Bool = false, recording: Bool = false) async throws {
         do {
-            try await waitForFence(batch.fence)
+            #if DEBUG
+            if let error = fenceFailureForTesting { throw error }
+            #endif
+            try await waitForFence(batch.fence, pipelined: pipelined)
         } catch {
-            terminal = true
-            discardIdleDispatchRecording()
-            // The GPU may still own the batch and the pending recording's retired dependencies.
-            quarantine.append(batch)
-            throw error
+            quarantineSubmission(batch, pipelined: pipelined, recording: recording)
+            if case GPUError.timeout = error { throw error }
+            throw GPUError.deviceLost("Vulkan fence wait failed: \(error)")
         }
     }
 
@@ -185,8 +187,7 @@ extension VulkanDevice {
             try vulkanCheck(native.f.endCommandBuffer(commandBuffer), "command recording")
             try submitBatch(&batch)
         } catch {
-            if case GPUError.deviceLost = error { terminal = true }
-            releaseBatch(batch)
+            failedSubmission(batch, error: error)
             throw error
         }
         try await waitForBatch(batch)

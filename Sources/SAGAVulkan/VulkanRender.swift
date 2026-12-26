@@ -386,12 +386,6 @@ extension VulkanDevice: RenderBackendDevice {
         var initView: UInt64 = 0, initPass: UInt64 = 0, initFramebuffer: UInt64 = 0
         var initScratch: VulkanHostBuffer?
         let blockCompressed = format.blockWidth > 1 || format.blockHeight > 1
-        func releaseInit() {
-            if initFramebuffer != 0 { g.destroyFramebuffer(device, initFramebuffer, nil) }
-            if initPass != 0 { g.destroyRenderPass(device, initPass, nil) }
-            if initView != 0 { g.destroyImageView(device, initView, nil) }
-            if let initScratch { native.destroy(initScratch) }
-        }
         var zeroRegions: [VkBufferImageCopy] = []
         if blockCompressed {
             // Compressed images cannot be cleared; copy zero blocks into every mip and layer instead.
@@ -478,20 +472,31 @@ extension VulkanDevice: RenderBackendDevice {
                 }
             }
         } catch {
-            if case GPUError.timeout = error { return }  // quarantined by runOneShot; the device is terminal
-            releaseInit()
-            g.destroyImage(device, image, nil)
-            f.freeMemory(device, memory, nil)
+            let discard: (isolated VulkanDevice) -> Void = { [initFramebuffer, initPass, initView, initScratch, image, memory] owner in
+                owner.releaseImageInitialization(initFramebuffer, initPass, initView, initScratch)
+                owner.native.g.destroyImage(owner.native.device, image, nil)
+                owner.native.f.freeMemory(owner.native.device, memory, nil)
+            }
+            if quarantine.isEmpty { discard(self) }
+            else { deferredDestruction.append(discard) }
+            if case GPUError.timeout = error {
+                throw GPUError.deviceLost("Vulkan texture initialization timed out")
+            }
             throw error
         }
-        releaseInit()
+        releaseImageInitialization(initFramebuffer, initPass, initView, initScratch)
         textures[id] = Texture(descriptor: descriptor, format: format, image: image, memory: memory)
     }
 
+    private func releaseImageInitialization(_ framebuffer: UInt64, _ pass: UInt64, _ view: UInt64, _ scratch: VulkanHostBuffer?) {
+        if framebuffer != 0 { native.g.destroyFramebuffer(native.device, framebuffer, nil) }
+        if pass != 0 { native.g.destroyRenderPass(native.device, pass, nil) }
+        if view != 0 { native.g.destroyImageView(native.device, view, nil) }
+        if let scratch { native.destroy(scratch) }
+    }
+
     public func destroyTexture(id: ResourceID) async {
-        guard let texture = textures.removeValue(forKey: id) else { return }
-        native.g.destroyImage(native.device, texture.image, nil)
-        native.f.freeMemory(native.device, texture.memory, nil)
+        destroyTextureNow(id: id)
     }
 
     // MARK: Render pipelines
@@ -771,13 +776,7 @@ extension VulkanDevice: RenderBackendDevice {
     }
 
     public func destroyRenderPipeline(id: ResourceID) async {
-        guard let state = renderPipelines.removeValue(forKey: id) else { return }
-        let f = native.f
-        f.destroyPipeline(native.device, state.pipeline, nil)
-        native.g.destroyRenderPass(native.device, state.renderPass, nil)
-        f.destroyPipelineLayout(native.device, state.layout, nil)
-        state.setLayouts.forEach { f.destroyDescriptorSetLayout(native.device, $0, nil) }
-        state.modules.forEach { f.destroyShaderModule(native.device, $0, nil) }
+        destroyRenderPipelineNow(id: id)
     }
 
     /// A single-subpass render pass with one color attachment that stays in GENERAL layout.
@@ -1338,12 +1337,14 @@ extension VulkanDevice {
 
 extension VulkanDevice {
     func destroyTextureNow(id: ResourceID) {
+        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyTextureNow(id: id) }; return }
         guard let texture = textures.removeValue(forKey: id) else { return }
         native.g.destroyImage(native.device, texture.image, nil)
         native.f.freeMemory(native.device, texture.memory, nil)
     }
 
     func destroyRenderPipelineNow(id: ResourceID) {
+        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyRenderPipelineNow(id: id) }; return }
         guard let state = renderPipelines.removeValue(forKey: id) else { return }
         let f = native.f
         f.destroyPipeline(native.device, state.pipeline, nil)

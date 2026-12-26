@@ -370,21 +370,21 @@
       "reason": "Windows COM/DXC/DXGI ABI boundary per native-backends ADR; raw pointers are confined to this backend. Hash records existing unchecked ownership; this policy is not a concurrency-safety proof."
     },
     "Sources/SAGAVulkan/VulkanDevice.swift": {
-      "sha256": "fb239cad87d3dec5c3f8e2e1bc105098308626819103a12476efb98538e8a1f3",
+      "sha256": "551251e7309e18702eb4ba57e5a6316065ab62873eafadf78b00ee2a61651d02",
       "patterns": [
         "unsafeBitCast\\b"
       ],
       "reason": "System Vulkan entry points resolved at runtime and cast to typed C ABI, per add-vulkan-and-direct3d-native-backends ADR; not a shader compiler bridge."
     },
     "Sources/SAGAVulkan/VulkanPresentation.swift": {
-      "sha256": "293e6910cfbc87cc9d3ec57893eb17ab13eab40056be5572727ce4de68532ffd",
+      "sha256": "b64ea17371dc8ce3ed743e7a3495328269a4523a041e428e967d01f7bd2b9eb9",
       "patterns": [
         "unsafeBitCast\\b"
       ],
       "reason": "System Vulkan entry points resolved at runtime and cast to typed C ABI, per add-vulkan-and-direct3d-native-backends ADR; not a shader compiler bridge."
     },
     "Sources/SAGAVulkan/VulkanRay.swift": {
-      "sha256": "cb056865b34862f2e3a93f99e021b924403a5d1410d9b3a74678dc17ae613130",
+      "sha256": "3234ead0fc6f463354f17ccfc378c38cfbc564e955b973d88bcc778c88d57eb1",
       "patterns": [
         "unsafeBitCast\\b"
       ],
@@ -443,7 +443,7 @@
       "reason": "Linux-only real Xlib/Wayland presentation fixture uses system dynamic entry points and synchronous registry callback state; not linked into the runtime product."
     },
     "Tests/SAGAFoundationTests/VulkanComputeTests.swift": {
-      "sha256": "804504a17f57ccd8fa15bf0322d83fe9216b7546355d8b5e71b95737bc3d6529",
+      "sha256": "9ce94038b76b8bd5ce54c4407c84245654cde95fba0a20fec84faab931d2c43a",
       "patterns": [
         "@unchecked\\s+Sendable"
       ],

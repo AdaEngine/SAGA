@@ -25,6 +25,8 @@ actor CommandTestBackend: CommandBackendDevice {
 }
 
 private actor PipelinedCommandTestBackend: PipelinedCommandBackendDevice {
+    nonisolated let supportsPipelinedCommands: Bool
+    init(pipelined: Bool = true) { supportsPipelinedCommands = pipelined }
     nonisolated let capabilities = try! DeviceCapabilities(maxBufferSize: 1024)
     let firstRetirement = Gate()
     let secondAdmission = Gate()
@@ -35,7 +37,10 @@ private actor PipelinedCommandTestBackend: PipelinedCommandBackendDevice {
     func allocateBuffer(id: ResourceID, descriptor: BufferDescriptor) {}
     func destroyBuffer(id: ResourceID) { destroyed.append(id) }
     func submit(_ submission: Submission) { serialSubmissions.append(submission.sequence) }
-    func submitCommands(_ submission: Submission, commands: [BufferCommand]) async throws -> [[UInt32]] { [] }
+    func submitCommands(_ submission: Submission, commands: [BufferCommand]) async throws -> [[UInt32]] {
+        serialSubmissions.append(submission.sequence)
+        return []
+    }
 
     func submitCommandList(
         _ submission: Submission, list: CommandList, onSubmitted: @escaping @Sendable () -> Void
@@ -49,6 +54,18 @@ private actor PipelinedCommandTestBackend: PipelinedCommandBackendDevice {
         }
         return []
     }
+}
+
+@Test func pipelinedCommandsOptOutUsesSerialBackend() async throws {
+    let backend = PipelinedCommandTestBackend(pipelined: false)
+    let device = try await Device.make(backend: backend)
+    let destination = try await device.createBuffer(.init(size: 4, usage: [.copyDestination]))
+    let ticket = try await device.writeBuffer(destination, bytes: [1, 0, 0, 0])
+    await backend.firstRetirement.release()
+    _ = try await ticket.wait()
+    #expect(await backend.submitted.isEmpty)
+    #expect(await backend.serialSubmissions == [ticket.sequence])
+    await device.close()
 }
 
 @Test(.timeLimit(.minutes(1)))

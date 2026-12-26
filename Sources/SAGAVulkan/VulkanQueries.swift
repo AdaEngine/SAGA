@@ -65,6 +65,7 @@ extension VulkanDevice: QuerySetBackendDevice {
     public func destroyQuerySet(id: ResourceID) async { destroyQuerySetNow(id: id) }
 
     func destroyQuerySetNow(id: ResourceID) {
+        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyQuerySetNow(id: id) }; return }
         guard let state = querySets.removeValue(forKey: id) else { return }
         native.g.destroyQueryPool(native.device, state.pool, nil)
     }
