@@ -57,7 +57,7 @@ final class VulkanInstance: Sendable {
 
     deinit { functions.destroyInstance(handle, nil) }
 
-    static func create() throws -> VulkanInstance {
+    static func create(provider: (any VulkanCreationProvider)? = nil) throws -> VulkanInstance {
         guard let library = VulkanLibrary.open(), let address = library.symbol("vkGetInstanceProcAddr") else {
             throw GPUError.adapterUnavailable
         }
@@ -65,7 +65,8 @@ final class VulkanInstance: Sendable {
         guard let createAddress = getInstanceProcAddr(0, "vkCreateInstance") else { throw GPUError.adapterUnavailable }
         let createInstance = unsafeBitCast(createAddress, to: CreateInstance.self)
         var application = VkApplicationInfo()
-        application.apiVersion = VK.version(1, 1)
+        application.apiVersion = provider?.apiVersion ?? VK.version(1, 1)
+        guard application.apiVersion >= VK.version(1, 1) else { throw GPUError.adapterUnavailable }
         // Surface extensions are optional: enable whichever the loader offers so a window can be attached later.
         var extensions: [String] = []
         typealias Enumerate = @convention(c) (UnsafePointer<CChar>?, UnsafeMutablePointer<UInt32>, UnsafeMutableRawPointer?) -> VkResult
@@ -93,7 +94,10 @@ final class VulkanInstance: Sendable {
                 info.pApplicationInfo = UnsafeRawPointer(applicationPointer)
                 info.enabledExtensionCount = UInt32(extensions.count)
                 info.ppEnabledExtensionNames = UnsafeRawPointer(names)
-                return withUnsafePointer(to: &info) { createInstance(UnsafeRawPointer($0), nil, &handle) }
+                return withUnsafePointer(to: &info) { pointer in
+                    if let provider { return provider.createInstance(address, pointer, &handle) }
+                    return createInstance(UnsafeRawPointer(pointer), nil, &handle)
+                }
             }
         }
         // VK_ERROR_INCOMPATIBLE_DRIVER, VK_ERROR_INITIALIZATION_FAILED: no usable Vulkan 1.1 driver.
@@ -116,6 +120,16 @@ public struct VulkanAdapter: Sendable {
 }
 
 public enum VulkanBackend {
+    /// Create an offscreen device on the exact GPU selected by an external presentation runtime.
+    public static func makeDevice(using provider: any VulkanCreationProvider, timeout: Duration = .seconds(10)) throws -> VulkanDevice {
+        let instance = try VulkanInstance.create(provider: provider)
+        let physical = try provider.physicalDevice(instance: instance.handle)
+        guard physical != 0, let selected = adapter(for: physical, instance: instance, requireGraphics: true) else {
+            throw GPUError.adapterUnavailable
+        }
+        return try VulkanDevice(adapter: selected, timeout: timeout, provider: provider)
+    }
+
     /// Returns the best Vulkan 1.1 adapter with a compute queue, or nil when no driver is installed.
     public static func requestAdapter() -> VulkanAdapter? {
         (try? requestAdapters())?.first
@@ -165,7 +179,12 @@ public enum VulkanBackend {
         try vulkanCheck(result, "physical device enumeration")
     }
 
-    private static func adapter(for physical: UInt, instance: VulkanInstance) -> VulkanAdapter? {
+    static func queueFamily(_ families: [VkQueueFamilyProperties], requireGraphics: Bool) -> Int? {
+        let required = VK.queueCompute | (requireGraphics ? 1 : 0)
+        return families.firstIndex { $0.queueFlags & required == required && $0.queueCount > 0 }
+    }
+
+    private static func adapter(for physical: UInt, instance: VulkanInstance, requireGraphics: Bool = false) -> VulkanAdapter? {
         let f = instance.functions
         // VkPhysicalDeviceProperties is 824 bytes; read fixed offsets from the Vulkan 1.0 layout.
         var properties = [UInt8](repeating: 0, count: 1024)
@@ -185,7 +204,7 @@ public enum VulkanBackend {
         families.withUnsafeMutableBufferPointer {
             f.getPhysicalDeviceQueueFamilyProperties(physical, &familyCount, UnsafeMutableRawPointer($0.baseAddress))
         }
-        guard let family = families.firstIndex(where: { $0.queueFlags & VK.queueCompute != 0 && $0.queueCount > 0 }) else {
+        guard let family = queueFamily(families, requireGraphics: requireGraphics) else {
             return nil
         }
 

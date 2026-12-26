@@ -29,7 +29,7 @@ final class VulkanNativeDevice: Sendable {
     var f: VulkanFunctions { instance.functions }
     let graphics: VulkanGraphicsFunctions
 
-    init(adapter: VulkanAdapter, swapchain: Bool = false) throws {
+    init(adapter: VulkanAdapter, swapchain: Bool = false, provider: (any VulkanCreationProvider)? = nil) throws {
         let support = adapter.limits.featureSupport
         if swapchain, !support.deviceExtensions.contains(VKPresent.swapchainExtension) {
             throw GPUError.unsupported("The Vulkan device does not support presentation")
@@ -143,7 +143,8 @@ final class VulkanNativeDevice: Sendable {
                     info.enabledExtensionCount = UInt32(deviceExtensions.count)
                     info.ppEnabledExtensionNames = UnsafeRawPointer(names)
                     return withUnsafePointer(to: &info) {
-                        adapter.instance.functions.createDevice(adapter.physical, UnsafeRawPointer($0), nil, &handle)
+                        if let provider { return provider.createDevice(adapter.physical, $0, &handle) }
+                        return adapter.instance.functions.createDevice(adapter.physical, UnsafeRawPointer($0), nil, &handle)
                     }
                 }
             }
@@ -345,9 +346,10 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     private static let idleResourceBufferByteLimit: UInt64 = 8 * 1024 * 1024
     private static let idleResourceBufferCountLimit = 256
 
-    init(adapter: VulkanAdapter, timeout: Duration, surface: VulkanSurfaceTarget? = nil, enablePresentation: Bool = false) throws {
+    init(adapter: VulkanAdapter, timeout: Duration, surface: VulkanSurfaceTarget? = nil, enablePresentation: Bool = false,
+         provider: (any VulkanCreationProvider)? = nil) throws {
         let presentable = surface != nil || enablePresentation
-        native = try VulkanNativeDevice(adapter: adapter, swapchain: presentable)
+        native = try VulkanNativeDevice(adapter: adapter, swapchain: presentable, provider: provider)
         self.adapter = adapter
         supportsPresentation = presentable
         if let surface { presenter = try VulkanPresenter(adapter: adapter, target: surface) }

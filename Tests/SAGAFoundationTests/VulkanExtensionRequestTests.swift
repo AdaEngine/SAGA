@@ -3,6 +3,17 @@ import Testing
 
 @Suite("Vulkan extension requests", .serialized)
 struct VulkanExtensionRequestTests {
+    @Test func externalPresentationNeedsGraphicsAndCompute() {
+        var compute = VkQueueFamilyProperties()
+        compute.queueCount = 1
+        compute.queueFlags = 2
+        var graphics = compute
+        graphics.queueFlags = 3
+        #expect(VulkanBackend.queueFamily([compute, graphics], requireGraphics: true) == 1)
+        #expect(VulkanBackend.queueFamily([compute], requireGraphics: true) == nil)
+        #expect(VulkanBackend.queueFamily([compute, graphics], requireGraphics: false) == 0)
+    }
+
     @Test func acceptsOnlyAvailableExtensionsInRequestOrderWithoutDuplicates() {
         let accepted = VulkanExtensionRequest.accepted(
             ["VK_A", "VK_MISSING", "VK_B", "VK_A"], available: ["VK_B", "VK_A"], alreadyEnabled: []
