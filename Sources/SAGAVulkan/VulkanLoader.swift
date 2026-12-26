@@ -17,7 +17,11 @@ import Darwin
 struct VulkanLibrary: Sendable {
     private let handle: UInt
 
-    static func open() -> VulkanLibrary? {
+    private static let loaded = load()
+
+    static func open() -> VulkanLibrary? { loaded }
+
+    private static func load() -> VulkanLibrary? {
         #if os(Windows)
         guard let module = LoadLibraryA("vulkan-1.dll") else { return nil }
         return VulkanLibrary(handle: UInt(bitPattern: module))
