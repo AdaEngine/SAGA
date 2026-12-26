@@ -260,11 +260,14 @@ extension VulkanNativeDevice {
 ///
 /// Buffers use host-visible coherent memory in this slice. Textures, samplers, render passes,
 /// indirect dispatch, immediates, queries and presentation are rejected with `GPUError.unsupported`.
-public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExternalTextureBackendDevice {
+public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExternalTextureBackendDevice, PipelinedCommandBackendDevice {
     public nonisolated let capabilities: DeviceCapabilities
     public nonisolated let adapterName: String
     public nonisolated let adapterKind: VulkanAdapterKind
     public nonisolated let supportsPresentation: Bool
+    public nonisolated let supportsPipelinedCommands: Bool
+    var submissions = VulkanSubmissionWindow()
+    var submissionWaiters: [CheckedContinuation<Void, Never>] = []
 
     struct Buffer {
         var descriptor: BufferDescriptor
@@ -324,8 +327,8 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     var accelerationStructures: [ResourceID: AccelerationStructureState] = [:]
     var cachedDrawValidator: Pipeline?
     var terminal = false
-    /// Native objects of timed-out batches stay alive: the GPU may still be using them.
-    var quarantine: [PendingBatch] = []
+    var quarantine: [UInt64: QuarantinedSubmission] = [:]
+    var deferredDestruction: [(isolated VulkanDevice) -> Void] = []
     /// Command pools and fences of retired batches. Creating and destroying them per submission dominates tiny submissions.
     var idleCommandPools: [(pool: UInt64, buffer: UInt)] = []
     var idleFences: [UInt64] = []
@@ -336,6 +339,10 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     var idleReadback: [VulkanHostBuffer] = []
     #if DEBUG
     var lastRenderPassCount = 0
+    var beforeFenceWaitForTesting: (@Sendable () async -> Void)?
+    var fenceFailureForTesting: GPUError?
+    var beforeFencePollForTesting: (@Sendable () async -> Void)?
+    var quarantinedReleasesForTesting = 0
     var lastImageViewCount = 0
     var lastGraphicsPipelineBindCount = 0
     #endif
@@ -347,7 +354,9 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     private static let idleResourceBufferCountLimit = 256
 
     init(adapter: VulkanAdapter, timeout: Duration, surface: VulkanSurfaceTarget? = nil, enablePresentation: Bool = false,
-         provider: (any VulkanCreationProvider)? = nil) throws {
+         provider: (any VulkanCreationProvider)? = nil,
+         pipelineCommands: Bool = VulkanSubmissionWindow.requested) throws {
+        supportsPipelinedCommands = pipelineCommands
         let presentable = surface != nil || enablePresentation
         native = try VulkanNativeDevice(adapter: adapter, swapchain: presentable, provider: provider)
         self.adapter = adapter
@@ -470,10 +479,12 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     }
 
     public func destroyExternalTexture(id: ResourceID) {
+        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyExternalTexture(id: id) }; return }
         if let external = externalTextures.removeValue(forKey: id) { native.destroy(external.parameters) }
     }
 
     public func destroyBuffer(id: ResourceID) {
+        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyBuffer(id: id) }; return }
         guard let buffer = buffers.removeValue(forKey: id) else { return }
         invalidateDispatchRecording(using: id)
         if pendingDispatchRecording?.resources.contains(id) == true {
@@ -509,6 +520,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     }
 
     public func close(owner: UInt64) {
+        if !quarantine.isEmpty { deferredDestruction.append { $0.close(owner: owner) }; return }
         discardIdleDispatchRecording()
         pendingDispatchRecording?.invalidated = true
         idleCommandPools.forEach { native.f.destroyCommandPool(native.device, $0.pool, nil) }
@@ -527,9 +539,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
         destroyHelper(cachedDrawValidator)
         cachedValidator = nil
         cachedDrawValidator = nil
-        if let presenter { presenter.destroy(native: native); self.presenter = nil }
-        for extra in extraPresenters.values { extra.destroy(native: native) }
-        extraPresenters.removeAll()
+        closePresenters()
         for id in buffers.keys where id.device == owner { destroyBuffer(id: id) }
         releaseIdleResourceBuffers()
         for id in pipelines.keys where id.device == owner { destroyComputePipeline(id: id) }
@@ -650,6 +660,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     }
 
     public func destroyComputePipeline(id: ResourceID) {
+        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyComputePipeline(id: id) }; return }
         guard let pipeline = pipelines.removeValue(forKey: id) else { return }
         invalidateDispatchRecording(using: id)
         if pendingDispatchRecording?.resources.contains(id) == true {
@@ -725,6 +736,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
         var commandBuffer: UInt = 0
         var descriptorPool: UInt64 = 0
         var fence: UInt64 = 0
+        var lostDuringQueueSubmit = false
         #if DEBUG
         var graphicsPipelineBindCount = 0
         #endif
@@ -735,13 +747,33 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     }
 
     public func submitCommandList(_ submission: Submission, list: CommandList) async throws -> [[UInt32]] {
+        try await runCommandList(submission, list: list, onSubmitted: nil)
+    }
+
+    public func submitCommandList(
+        _ submission: Submission, list: CommandList, onSubmitted: @escaping @Sendable () -> Void
+    ) async throws -> [[UInt32]] {
+        try await runCommandList(submission, list: list, onSubmitted: onSubmitted)
+    }
+
+    private func runCommandList(
+        _ submission: Submission, list: CommandList, onSubmitted: (@Sendable () -> Void)?
+    ) async throws -> [[UInt32]] {
         try requireActive()
-        if submission.commandsValidated, try writeMappedBufferUploads(list) { return [] }
+        while onSubmitted != nil && submissions.isFull {
+            await withCheckedContinuation { submissionWaiters.append($0) }
+            try requireActive()
+        }
+        if submission.commandsValidated, try writeMappedBufferUploads(list) {
+            onSubmitted?()
+            return []
+        }
         if submission.commandsValidated, pendingDispatchRecording == nil,
            let recording = idleDispatchRecording, recording.matches(list) {
             idleDispatchRecording = nil
             pendingDispatchRecording = .init(resources: recording.resources)
             try await replayDispatchRecording(recording)
+            onSubmitted?()
             return []
         }
         let recordForReuse = submission.commandsValidated && pendingDispatchRecording == nil
@@ -774,13 +806,6 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
         var readbackSize: UInt64 = 0
         var descriptorTotals = DescriptorTotals()
         var indirectLimits: [(linear: UInt32, axis: UInt32)] = []
-        // The validators are created on first use and live as long as the device.
-        var validator: Pipeline? = cachedValidator
-        var drawValidator: Pipeline? = cachedDrawValidator
-        defer {
-            cachedValidator = validator
-            cachedDrawValidator = drawValidator
-        }
 
         func planLegacy(_ recorded: BufferCommand) throws {
             if revalidate { guard recorded.resources.allSatisfy(pinned.contains) else {
@@ -861,7 +886,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
                 descriptorTotals.sets += UInt32(plan.pipeline.setLayouts.count)
                 if plan.indirect != nil {
                     // GPU-authored group counts go through the dispatch validator before the draw.
-                    validator = try validator ?? dispatchValidatorPipeline()
+                    if cachedValidator == nil { cachedValidator = try dispatchValidatorPipeline() }
                     descriptorTotals.sets += 1
                     descriptorTotals.add(VK.DescriptorType.storageBuffer, 3)
                     indirectLimits.append(plan.meshUsesTask
@@ -888,7 +913,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
                 operations.append(.render(plan))
             case .renderIndirect:
                 let plan = try planIndirectRender(command, slot: indirectLimits.count, totals: &descriptorTotals)
-                drawValidator = try drawValidator ?? drawValidatorPipeline()
+                if cachedDrawValidator == nil { cachedDrawValidator = try drawValidatorPipeline() }
                 descriptorTotals.sets += UInt32(plan.pipeline.setLayouts.count) + 1
                 descriptorTotals.add(VK.DescriptorType.storageBuffer, 3)
                 indirectLimits.append((plan.indexed == nil ? 3 : 4, 0))
@@ -933,8 +958,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
                     operations.append(.dispatch(DispatchPlan(pipeline: pipeline, writes: writes, groups: groups,
                                                              immediates: dispatch.immediates, indirect: nil)))
                 case .indirect(let source, let offset):
-                    let validatorPipeline = try validator ?? dispatchValidatorPipeline()
-                    validator = validatorPipeline
+                    if cachedValidator == nil { cachedValidator = try dispatchValidatorPipeline() }
                     descriptorTotals.sets += 1
                     descriptorTotals.add(VK.DescriptorType.storageBuffer, 3)
                     operations.append(.dispatch(DispatchPlan(
@@ -1009,7 +1033,10 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
                 try planCompact(record)
             }
         }
-        guard !operations.isEmpty else { return [] }
+        guard !operations.isEmpty else {
+            onSubmitted?()
+            return []
+        }
 
         var batch = PendingBatch()
         let f = native.f
@@ -1169,7 +1196,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
                         barrier()
                         plan.indirectArguments = (arguments.handle, validatedOffset)
                     } else
-                    if let indirect = plan.indirect, plan.meshGroups != nil, let validator, let scratch = batch.scratch {
+                    if let indirect = plan.indirect, plan.meshGroups != nil, let validator = cachedValidator, let scratch = batch.scratch {
                         let base = UInt64(indirect.slot) * Self.scratchStride
                         copy(indirect.source, indirect.offset, scratch.handle, base, 12)
                         barrier()
@@ -1183,7 +1210,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
                         f.cmdDispatch(commandBuffer, 1, 1, 1)
                         barrier()
                         plan.indirectArguments = (scratch.handle, base + 256)
-                    } else if let indirect = plan.indirect, let drawValidator, let scratch = batch.scratch {
+                    } else if let indirect = plan.indirect, let drawValidator = cachedDrawValidator, let scratch = batch.scratch {
                         let base = UInt64(indirect.slot) * Self.scratchStride
                         copy(indirect.source, indirect.offset, scratch.handle, base, plan.indexed == nil ? 16 : 20)
                         barrier()
@@ -1207,7 +1234,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
                         f.cmdBindPipeline(commandBuffer, VK.pipelineBindPointCompute, pipeline.pipeline)
                     }
                     var indirectOffset: UInt64 = 0
-                    if let indirect = plan.indirect, let validator, let scratch = batch.scratch {
+                    if let indirect = plan.indirect, let validator = cachedValidator, let scratch = batch.scratch {
                         let base = UInt64(indirect.slot) * Self.scratchStride
                         copy(indirect.source, indirect.offset, scratch.handle, base, 12)
                         barrier()
@@ -1256,19 +1283,29 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
 
             try submitBatch(&batch)
         } catch {
-            if case GPUError.deviceLost = error { terminal = true }
-            releaseBatch(batch)
+            failedSubmission(batch, error: error)
             throw error
         }
 
         if recordForReuse {
             let resources = Set(submission.resources).union(list.pipelines.map(\.id))
             pendingDispatchRecording = .init(resources: resources)
-            try await waitForBatch(batch)
+            try await waitForBatch(batch, recording: true)
             finishDispatchRecording(.init(list: list, batch: batch, resources: resources))
+            onSubmitted?()
             return []
         }
-        try await waitForBatch(batch)
+        // All resource-bearing operations finish with an all-commands memory barrier. The next
+        // list may now enter the same queue. Only a signalled fence permits pool reuse or readback.
+        if let onSubmitted {
+            submissions.submitted(fence: batch.fence, resources: submission.resources)
+            onSubmitted()
+        }
+        #if DEBUG
+        if onSubmitted != nil { await beforeFenceWaitForTesting?() }
+        #endif
+        try await waitForBatch(batch, pipelined: onSubmitted != nil)
+        if onSubmitted != nil { finishSubmission(fence: batch.fence) }
         var results: [[UInt32]] = []
         if let readback = batch.readback {
             for (operation, size) in zip(operations.compactMap { operation -> UInt64? in
@@ -1290,16 +1327,12 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
         return results
     }
 
-    /// The trusted device queue has retired earlier commands for these resource IDs. Vulkan makes coherent host
-    /// writes visible on the next queue submission, so an upload-only job needs neither a transfer nor a fence.
+    /// Vulkan makes coherent host writes visible on the next submission. Check all destinations
+    /// before writing the first byte, since an earlier command may still be using a buffer.
     /// Keep uploads interleaved with other commands in the regular path, where GPU barriers enforce their order.
     private func writeMappedBufferUploads(_ list: CommandList) throws -> Bool {
-        let commands = list.legacyCommands
-        guard !commands.isEmpty, commands.count == list.count, commands.allSatisfy({
-            if case .writeBytes = $0 { return true }
-            return false
-        }) else { return false }
-        for command in commands {
+        guard submissions.canMapUploads(list) else { return false }
+        for command in list.legacyCommands {
             guard case .writeBytes(let id, let offset, let bytes, let dataOffset, let byteCount) = command,
                   let buffer = buffers[id] else { throw GPUError.validation("Unknown Vulkan upload buffer") }
             let source = try BufferCommand.uploadBytes(bytes, dataOffset: dataOffset, byteCount: byteCount)
@@ -1380,7 +1413,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     /// Waits for the fence on a dispatch thread, so no cooperative thread blocks and completion wakes the caller
     /// immediately (sleep-polling is limited by the OS timer tick, about 15.6 ms on Windows).
     /// Cancelling the caller does not stop the wait, because native resources must outlive the GPU work.
-    func waitForFence(_ fence: UInt64) async throws {
+    func waitForFence(_ fence: UInt64, pipelined: Bool = false) async throws {
         // Short work usually finishes within microseconds. Spinning briefly avoids a thread hop and wake-up latency.
         let clock = ContinuousClock()
         let spinUntil = clock.now + .microseconds(150)
@@ -1388,7 +1421,8 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
             let status = native.f.getFenceStatus(native.device, fence)
             if status == VK.success { return }
             guard status == VK.notReady else { try vulkanCheck(status, "fence wait"); return }
-            if clock.now >= spinUntil { break }
+            // Yield the Vulkan actor promptly so it can encode the next accepted list.
+            if pipelined || clock.now >= spinUntil { break }
         }
         let wait = native.f.waitForFences
         let device = native.device

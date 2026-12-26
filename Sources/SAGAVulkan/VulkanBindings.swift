@@ -81,6 +81,7 @@ extension VulkanDevice: SamplerBackendDevice {
     public func destroySampler(id: ResourceID) async { destroySamplerNow(id: id) }
 
     func destroySamplerNow(id: ResourceID) {
+        if !quarantine.isEmpty { deferredDestruction.append { $0.destroySamplerNow(id: id) }; return }
         guard let sampler = samplers.removeValue(forKey: id) else { return }
         native.g.destroySampler(native.device, sampler.handle, nil)
     }

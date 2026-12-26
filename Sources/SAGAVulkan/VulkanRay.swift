@@ -163,6 +163,7 @@ extension VulkanDevice {
     public func destroyAccelerationStructure(id: ResourceID) async { destroyAccelerationStructureNow(id: id) }
 
     func destroyAccelerationStructureNow(id: ResourceID) {
+        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyAccelerationStructureNow(id: id) }; return }
         guard let state = accelerationStructures.removeValue(forKey: id), let ray = native.ray else { return }
         ray.destroy(native.device, state.handle, nil)
         native.destroy(state.buffer)

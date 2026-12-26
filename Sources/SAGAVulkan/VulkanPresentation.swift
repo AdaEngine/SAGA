@@ -1,5 +1,6 @@
 import SAGATypes
 import SAGABackend
+import Dispatch
 #if os(Windows)
 import WinSDK
 #endif
@@ -401,8 +402,11 @@ final class VulkanPresenter {
         if handle != 0 { functions.destroySwapchain(device, handle, nil) }
     }
 
-    func destroy(native: VulkanNativeDevice) {
-        _ = native.f.deviceWaitIdle(native.device)
+    #if DEBUG
+    var idleFailureForTesting: VkResult?
+    #endif
+
+    fileprivate func destroyAfterIdle(native: VulkanNativeDevice) {
         releaseSwapchain(device: native.device, handle: swapchain)
         swapchain = 0
         functions.destroySurface(native.instance.handle, surface, nil)
@@ -463,6 +467,7 @@ extension VulkanDevice: PresentationBackendDevice {
         _ target: VulkanSurfaceTarget, prefersLatestFrame: Bool, prefersUncapped: Bool,
         onPresentationRetryChanged: (@Sendable (Bool) -> Void)?
     ) throws -> (UInt32, VulkanPresenter) {
+        try requireActive()
         guard supportsPresentation else { throw GPUError.unsupported("This Vulkan device has no presentation support") }
         let id = nextSurfaceID
         let presenter = try VulkanPresenter(
@@ -474,13 +479,48 @@ extension VulkanDevice: PresentationBackendDevice {
         return (id, presenter)
     }
 
-    /// Detaches a surface. The device can still attach replacement surfaces.
-    public func removeSurface(_ id: UInt32) {
-        if id == 0 {
-            presenter?.destroy(native: native)
-            presenter = nil
-        } else {
-            extraPresenters.removeValue(forKey: id)?.destroy(native: native)
+    /// The caller can release its platform window lease once this returns.
+    public func removeSurface(_ id: UInt32) async {
+        while true {
+            if !quarantine.isEmpty {
+                await withCheckedContinuation { waiter in
+                    deferredDestruction.append { _ in waiter.resume() }
+                }
+            } else if detachSurface(id) {
+                return
+            } else {
+                // Idle failed without confirming device loss. Retain the presenter and lease
+                // even if the caller cancels. Release the actor between attempts.
+                stopSubmissions()
+                await withCheckedContinuation { waiter in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { waiter.resume() }
+                }
+            }
+        }
+    }
+
+    /// Actor isolation orders idle checks with queue submissions. Look up by ID on each
+    /// attempt so a concurrent close and a pending removal cannot destroy the same surface.
+    private func detachSurface(_ id: UInt32) -> Bool {
+        guard let surface = id == 0 ? presenter : extraPresenters[id] else { return true }
+        let status = native.f.deviceWaitIdle(native.device)
+        #if DEBUG
+        let result = status == VK.success ? surface.idleFailureForTesting ?? status : status
+        #else
+        let result = status
+        #endif
+        // Loss permits teardown, but no replacement surface may be attached to a lost device.
+        if result == VK.deviceLost { stopSubmissions() }
+        guard result == VK.success || result == VK.deviceLost else { return false }
+        surface.destroyAfterIdle(native: native)
+        if id == 0 { presenter = nil } else { extraPresenters.removeValue(forKey: id) }
+        return true
+    }
+
+    func closePresenters() {
+        for id in [UInt32(0)] + Array(extraPresenters.keys) where !detachSurface(id) {
+            stopSubmissions()
+            Task.detached { [self] in await removeSurface(id) }
         }
     }
 
@@ -535,9 +575,10 @@ extension VulkanDevice: PresentationBackendDevice {
             let commandBuffer = try acquireCommandBuffer(batch: &batch)
             var begin = VkCommandBufferBeginInfo()
             try vulkanCheck(withUnsafePointer(to: &begin) { f.beginCommandBuffer(commandBuffer, UnsafeRawPointer($0)) }, "presentation recording")
-            func transition(from old: UInt32, to new: UInt32, access: UInt32) {
+            func transition(from old: UInt32, to new: UInt32, source: UInt32, destination: UInt32) {
                 var barrier = VkImageMemoryBarrier()
-                barrier.dstAccessMask = access
+                barrier.srcAccessMask = source
+                barrier.dstAccessMask = destination
                 barrier.oldLayout = old
                 barrier.newLayout = new
                 barrier.image = image
@@ -546,7 +587,7 @@ extension VulkanDevice: PresentationBackendDevice {
                                          0, nil, 0, nil, 1, UnsafeRawPointer($0))
                 }
             }
-            transition(from: VK.Image.layoutUndefined, to: VKPresent.layoutTransferDestination, access: VKPresent.accessTransferWrite)
+            transition(from: VK.Image.layoutUndefined, to: VKPresent.layoutTransferDestination, source: 0, destination: VKPresent.accessTransferWrite)
             var region = VkImageBlit()
             region.srcOffsets = (VkOffset3D(), VkOffset3D(x: Int32(sourceExtent.width), y: Int32(sourceExtent.height), z: 1))
             region.dstOffsets = (VkOffset3D(), VkOffset3D(x: Int32(extent.width), y: Int32(extent.height), z: 1))
@@ -554,14 +595,13 @@ extension VulkanDevice: PresentationBackendDevice {
                 functions.cmdBlitImage(commandBuffer, sourceImage, VK.Image.layoutGeneral, image,
                                        VKPresent.layoutTransferDestination, 1, UnsafeRawPointer($0), 0)
             }
-            transition(from: VKPresent.layoutTransferDestination, to: VKPresent.layoutPresentSource, access: 0)
+            transition(from: VKPresent.layoutTransferDestination, to: VKPresent.layoutPresentSource, source: VKPresent.accessTransferWrite, destination: 0)
             try vulkanCheck(f.endCommandBuffer(commandBuffer), "presentation recording")
             try submitBatch(&batch, waiting: acquire, signaling: renderDone)
         } catch {
             // The acquired image and semaphore were not consumed. Recreate them before another acquire.
             presenter.invalidate()
-            if case GPUError.deviceLost = error { terminal = true }
-            releaseBatch(batch)
+            failedSubmission(batch, error: error)
             throw error
         }
 
@@ -596,7 +636,7 @@ extension VulkanDevice: PresentationBackendDevice {
             presenter.reportPresentationRetry(false)
             return
         }
-        if result == VK.deviceLost { terminal = true }
+        if result == VK.deviceLost { stopSubmissions() }
         try vulkanCheck(result, "presentation")
     }
 }

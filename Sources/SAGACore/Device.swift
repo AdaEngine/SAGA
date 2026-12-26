@@ -948,7 +948,7 @@ public actor Device {
             let error = normalize(error); record(error); throw error
         }
         if !usesAccelerationTracking {
-            if let pipelined = commandBackend as? any PipelinedCommandBackendDevice {
+            if let pipelined = commandBackend as? any PipelinedCommandBackendDevice, pipelined.supportsPipelinedCommands {
                 let (sequence, completion) = try enqueue(Array(commandResources), pipelines: true) { submission, submitted in
                     try await pipelined.submitCommandList(submission.markingCommandsValidated(), list: list, onSubmitted: submitted)
                 }

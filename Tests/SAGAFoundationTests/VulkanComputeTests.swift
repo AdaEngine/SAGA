@@ -27,6 +27,89 @@ private let program = """
 private let sourceSlot = ComputeBindingSlot(binding: 1)
 private let destinationSlot = ComputeBindingSlot(binding: 3)
 
+#if DEBUG
+private extension VulkanDevice {
+    var hasRetiredUpload: Bool { !idleStaging.isEmpty }
+
+    func holdRetirement(_ hook: @escaping @Sendable () async -> Void) {
+        beforeFenceWaitForTesting = hook
+    }
+}
+
+private actor VulkanAdmissionProbe {
+    let resume = Gate()
+    private(set) var count = 0
+
+    func reachedFence() async {
+        count += 1
+        await resume.wait()
+    }
+}
+#endif
+
+@Test(.enabled(if: vulkanAvailable), .gpuExclusive, .timeLimit(.minutes(1)))
+func vulkanPipelinedCommandsPreserveDispatchSnapshotsAndRetirement() async throws {
+    let adapter = try #require(VulkanBackend.requestAdapter())
+    let backend = try VulkanDevice(adapter: adapter, timeout: .seconds(10), pipelineCommands: true)
+    let device = try await Device.make(backend: backend)
+    #if DEBUG
+    let probe = VulkanAdmissionProbe()
+    #endif
+    do {
+        let shader = try IndependentShaderCompiler().compileCompute(.wgsl(program), to: .spirv)
+        let pipeline = try await device.createComputePipeline(shader)
+        let input = try await device.createBuffer(.init(size: 16, usage: [.storage, .copyDestination]))
+        let output = try await device.createBuffer(.init(size: 16, usage: [.storage, .copySource]))
+        let readback = try await device.createBuffer(.init(size: 16, usage: [.copyDestination, .mapRead]))
+        #if DEBUG
+        // Hold four real submissions before their fence waits, independent of how fast the GPU is.
+        await backend.holdRetirement { await probe.reachedFence() }
+        #endif
+        var tickets: [(CommandTicket, CommandTicket, CommandTicket)] = []
+        for value in UInt8(1)...32 {
+            let upload = try await device.writeBuffer(input, bytes: Array(repeating: [value, 0, 0, 0], count: 4).flatMap { $0 })
+            let dispatch = try await device.submitCommands([
+                .dispatchCompute(pipeline: pipeline, bindings: [sourceSlot: input, destinationSlot: output], workgroups: .init(x: 1)),
+            ])
+            let snapshot = try await device.submitCommands([
+                .copy(source: output, destination: readback), .read(buffer: readback, byteCount: 16),
+            ])
+            tickets.append((upload, dispatch, snapshot))
+        }
+        try await device.destroyBuffer(input)
+        #if DEBUG
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while await probe.count < VulkanSubmissionWindow.limit, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        // Even a fast adapter must admit multiple submissions before retiring the first.
+        #expect(await probe.count == VulkanSubmissionWindow.limit)
+        #expect(await backend.resourceCountsForTesting().buffers == 3)
+        await probe.resume.release()
+        #endif
+        for (index, group) in tickets.enumerated() {
+            #expect(try await group.0.wait().isEmpty)
+            #expect(try await group.1.wait().isEmpty)
+            #expect(try await group.2.wait() == [Array(repeating: UInt32(index + 1) * 3 + 7, count: 4)])
+        }
+        #if DEBUG
+        // Only the upload-only jobs can allocate staging in this stream. An earlier dispatch
+        // pinned the destination while its retirement was held, forcing a staged upload.
+        #expect(await backend.hasRetiredUpload)
+        #endif
+        #expect(await backend.resourceCountsForTesting().buffers == 2)
+    } catch {
+        #if DEBUG
+        await probe.resume.release()
+        #endif
+        await device.close()
+        throw error
+    }
+    await device.close()
+    #expect(await backend.resourceCountsForTesting().buffers == 0)
+}
+
 @Test(.enabled(if: vulkanAvailable), .gpuExclusive) func vulkanAdapterReportsUsableLimits() throws {
     let adapter = try #require(VulkanBackend.requestAdapter())
     #expect(!adapter.name.isEmpty)
@@ -861,6 +944,100 @@ private final class TestWindow: @unchecked Sendable {
 enum Win32TestPresentation: CaseIterable {
     case primary, latest, uncapped
 }
+
+#if DEBUG
+private extension VulkanDevice {
+    func failWindowFence(until gate: Gate) {
+        fenceFailureForTesting = .timeout
+        beforeFencePollForTesting = { await gate.wait() }
+    }
+
+    var pendingDisposals: Int { deferredDestruction.count }
+    var hasWindow: Bool { presenter != nil }
+    func failSurfaceIdle(_ result: VkResult?) { presenter?.idleFailureForTesting = result }
+}
+
+private actor WindowLease {
+    private(set) var released = false
+    func release() { released = true }
+}
+
+@Test(.enabled(if: vulkanAvailable), .gpuExclusive, .timeLimit(.minutes(1)), arguments: [false, true])
+func vulkanSurfaceIdleErrorsRejectReplacementWindows(outOfMemory: Bool) async throws {
+    let window = TestWindow()
+    defer { window.close() }
+    try #require(window.handle != nil)
+    let target = VulkanSurfaceTarget.win32(hinstance: UInt(bitPattern: GetModuleHandleW(nil)), hwnd: UInt(bitPattern: window.handle))
+    let backend: VulkanDevice
+    do { backend = try VulkanBackend.makeDevice(surface: target) }
+    catch GPUError.unsupported { return }
+    let device = try await Device.make(backend: backend)
+    await backend.failSurfaceIdle(outOfMemory ? VK.outOfHostMemory : VK.deviceLost)
+    let lease = WindowLease()
+    let removal = Task {
+        await backend.removeSurface(0)
+        await lease.release()
+    }
+    if outOfMemory {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while await !backend.terminal, clock.now < deadline { await Task.yield() }
+        #expect(await backend.terminal)
+        #expect(await backend.hasWindow)
+        #expect(await !lease.released)
+        await backend.failSurfaceIdle(nil)
+    }
+    await removal.value
+    #expect(await backend.terminal)
+    #expect(await !backend.hasWindow)
+    #expect(await lease.released)
+    await #expect(throws: GPUError.self) { try await backend.addSurface(target) }
+    await device.close()
+}
+
+@Test(.enabled(if: vulkanAvailable), .gpuExclusive, .timeLimit(.minutes(1)))
+func vulkanSurfaceRemovalKeepsWindowLeaseThroughFailedFenceAndClose() async throws {
+    let window = TestWindow()
+    defer { window.close() }
+    try #require(window.handle != nil)
+    let target = VulkanSurfaceTarget.win32(hinstance: UInt(bitPattern: GetModuleHandleW(nil)), hwnd: UInt(bitPattern: window.handle))
+    let backend: VulkanDevice
+    do { backend = try VulkanBackend.makeDevice(surface: target) }
+    catch GPUError.unsupported { return }
+    let device = try await Device.make(backend: backend)
+    let gate = Gate()
+    let lease = WindowLease()
+    do {
+        let buffer = try await device.createBuffer(.init(size: 16, usage: [.copyDestination]))
+        await backend.failWindowFence(until: gate)
+        let ticket = try await device.submitCommands([.clearBuffer(buffer: buffer)])
+        await #expect(throws: GPUError.self) { try await ticket.wait() }
+        await #expect(throws: GPUError.self) { try await backend.addSurface(target) }
+        let previous = await backend.pendingDisposals
+        let removal = Task {
+            await backend.removeSurface(0)
+            await lease.release()
+        }
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while await backend.pendingDisposals == previous, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(await backend.pendingDisposals > previous)
+        await device.close()
+        #expect(await backend.hasWindow)
+        #expect(await !lease.released)
+        await gate.release()
+        await removal.value
+        #expect(await !backend.hasWindow)
+        #expect(await lease.released)
+    } catch {
+        await gate.release()
+        await device.close()
+        throw error
+    }
+}
+#endif
 
 @Test(.enabled(if: vulkanAvailable), .gpuExclusive, arguments: Win32TestPresentation.allCases)
 func vulkanPresentsToAWin32WindowAndRebuildsItsSwapchain(presentation: Win32TestPresentation) async throws {
