@@ -1,10 +1,59 @@
 #if canImport(Metal) && canImport(QuartzCore)
+import Dispatch
 import QuartzCore
 import SAGABackend
 import SAGACore
 @testable import SAGAMetal
 import SAGATypes
 import Testing
+
+#if os(macOS)
+@MainActor
+@Test func metalPresentLetsMainActorRemoveASurfaceWhileAcquiringADrawable() async throws {
+    let layer = WaitingMetalLayer()
+    let backend = try MetalBackend.makePresentableDevice()
+    let surface = try backend.addSurface(MetalPresentationSurface(layer: layer))
+    let device = try await Device.make(backend: backend)
+    do {
+        let target = try await device.createTexture(.init(width: 8, height: 8, format: .bgra8Unorm, usage: .copySource))
+        let ticket = try await device.present(target, surface: surface)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while backend.presentingSurfaces[surface] == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(backend.presentingSurfaces[surface] == 1, "The main actor must run while drawable acquisition waits.")
+        #expect(backend.inFlight.isEmpty)
+        let removal = Task { await backend.removeSurface(surface) }
+        while backend.surfaces[surface] != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(backend.surfaces[surface] == nil)
+        #expect(layer.device != nil, "The surface must stay attached while acquisition is pending.")
+        layer.drawableSize = CGSize(width: 16, height: 16)
+        layer.acquisition.signal()
+        layer.acquisition.signal()
+        try await ticket.wait()
+        #expect(layer.drawableSize == CGSize(width: 8, height: 8))
+        await removal.value
+        #expect(layer.device == nil)
+        await device.close()
+    } catch {
+        layer.acquisition.signal()
+        await device.close()
+        await backend.removeSurface(surface)
+        throw error
+    }
+}
+
+private final class WaitingMetalLayer: CAMetalLayer {
+    let acquisition = DispatchSemaphore(value: 0)
+
+    override func nextDrawable() -> (any CAMetalDrawable)? {
+        guard acquisition.wait(timeout: .now() + .seconds(2)) == .success else { return nil }
+        return super.nextDrawable()
+    }
+}
+#endif
 
 @MainActor
 @Test func metalPresentAdmitsCommandsAndBoundsPendingPresentations() async throws {

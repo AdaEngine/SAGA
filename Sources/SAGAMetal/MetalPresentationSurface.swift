@@ -50,11 +50,26 @@ public final class MetalPresentationSurface {
         layer.device = nil
     }
 
-    func acquire(width: UInt32, height: UInt32) throws -> any CAMetalDrawable {
+    func acquire(width: UInt32, height: UInt32) async throws -> any CAMetalDrawable {
         let size = CGSize(width: Int(width), height: Int(height))
         if layer.drawableSize != size { layer.drawableSize = size }
-        guard let drawable = layer.nextDrawable() else {
+        #if os(macOS)
+        let pool = MetalDrawableAcquisition(layer: layer)
+        var next = await pool.nextDrawable()
+        if next.map({ $0.texture.width != Int(width) || $0.texture.height != Int(height) }) == true {
+            // A host view can resize the layer while acquisition is suspended.
+            next = nil
+            if layer.drawableSize != size { layer.drawableSize = size }
+            next = await pool.nextDrawable()
+        }
+        #else
+        let next = layer.nextDrawable()
+        #endif
+        guard let drawable = next else {
             throw GPUError.backendFailure("Metal surface did not supply a drawable")
+        }
+        guard drawable.texture.width == Int(width), drawable.texture.height == Int(height) else {
+            throw GPUError.backendFailure("Metal drawable size did not match the presentation source")
         }
         #if !targetEnvironment(simulator)
         if let onPresented {
@@ -66,6 +81,7 @@ public final class MetalPresentationSurface {
         #endif
         return drawable
     }
+
     #else
     private init() {}
     #endif

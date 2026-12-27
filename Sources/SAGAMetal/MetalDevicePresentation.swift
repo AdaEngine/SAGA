@@ -20,7 +20,7 @@ extension MetalDevice: PipelinedPresentationBackendDevice {
     ) async throws {
         #if canImport(Metal) && canImport(QuartzCore)
         // Device admits submissions in order at commit. A slot stays occupied until GPU retirement.
-        while presentationCount >= Self.pipelinedPresentLimit {
+        while acquiringDrawable || presentationCount >= Self.pipelinedPresentLimit {
             await withCheckedContinuation { pendingPresents.append($0) }
         }
         #endif
@@ -33,6 +33,12 @@ extension MetalDevice: PipelinedPresentationBackendDevice {
 
     #if canImport(Metal) && canImport(QuartzCore)
     private var presentationCount: Int { presentingSurfaces.values.reduce(0, +) }
+
+    private func wakePresentWaiters() {
+        let waiters = pendingPresents
+        pendingPresents.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
 
     /// Native device for configuring a MetalKit view before attaching its layer.
     public var metalDevice: any MTLDevice { native }
@@ -84,9 +90,7 @@ extension MetalDevice: PipelinedPresentationBackendDevice {
             } else {
                 presentingSurfaces[id] = remaining
             }
-            let waiters = pendingPresents
-            pendingPresents.removeAll()
-            for waiter in waiters { waiter.resume() }
+            wakePresentWaiters()
         }
         let pipeline: any MTLRenderPipelineState
         if let surfacePipeline {
@@ -95,10 +99,18 @@ extension MetalDevice: PipelinedPresentationBackendDevice {
             pipeline = try MetalSurfaceCopy.makePipeline(device: native)
             surfacePipeline = pipeline
         }
-        let drawable = try surface.acquire(width: descriptor.width, height: descriptor.height)
-        guard drawable.texture.width == Int(descriptor.width), drawable.texture.height == Int(descriptor.height) else {
-            throw GPUError.backendFailure("Metal drawable size did not match the presentation source")
+        // Keep the reservation through acquisition so SAGA cannot resize or detach
+        // the layer during the wait. The submission callback still runs at commit.
+        let drawable: any CAMetalDrawable
+        do {
+            acquiringDrawable = true
+            defer {
+                acquiringDrawable = false
+                if presentationCount < Self.pipelinedPresentLimit { wakePresentWaiters() }
+            }
+            drawable = try await surface.acquire(width: descriptor.width, height: descriptor.height)
         }
+        try requireActive()
         guard let commands = queue.makeCommandBuffer() else { throw GPUError.outOfMemory }
         let clear = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         var initialized: [ResourceID: Set<TextureSubresource>] = [:]
