@@ -9,17 +9,22 @@ import QuartzCore
 #endif
 
 extension MetalDevice: PipelinedPresentationBackendDevice {
+    #if os(macOS)
+    private static let pipelinedPresentLimit = 2
+    #else
+    private static let pipelinedPresentLimit = 1
+    #endif
+
     public func present(
         _ submission: Submission, source: ResourceID, surface: UInt32, onSubmitted: @escaping @Sendable () -> Void
     ) async throws {
         #if canImport(Metal) && canImport(QuartzCore)
-        // Later command lists may enter the same ordered Metal queue after commit.
-        // Another present must wait until the current drawable has retired.
-        while presentingSurface != nil {
+        // Device admits submissions in order at commit. A slot stays occupied until GPU retirement.
+        while presentationCount >= Self.pipelinedPresentLimit {
             await withCheckedContinuation { pendingPresents.append($0) }
         }
         #endif
-        try await encodePresent(submission, source: source, surface: surface, callback: onSubmitted)
+        try await encodePresent(submission, source: source, surface: surface, callback: onSubmitted, limit: Self.pipelinedPresentLimit)
     }
 
     public func present(_ submission: Submission, source: ResourceID) async throws {
@@ -27,6 +32,8 @@ extension MetalDevice: PipelinedPresentationBackendDevice {
     }
 
     #if canImport(Metal) && canImport(QuartzCore)
+    private var presentationCount: Int { presentingSurfaces.values.reduce(0, +) }
+
     /// Native device for configuring a MetalKit view before attaching its layer.
     public var metalDevice: any MTLDevice { native }
 
@@ -42,8 +49,8 @@ extension MetalDevice: PipelinedPresentationBackendDevice {
 
     public func removeSurface(_ id: UInt32) async {
         guard let surface = surfaces.removeValue(forKey: id) else { return }
-        if presentingSurface == id {
-            await withCheckedContinuation { surfaceRetirement = $0 }
+        if presentingSurfaces[id] != nil {
+            await withCheckedContinuation { surfaceRetirements[id] = $0 }
         }
         surface.detach()
     }
@@ -53,11 +60,14 @@ extension MetalDevice: PipelinedPresentationBackendDevice {
         try await encodePresent(submission, source: source, surface: id, callback: nil)
     }
 
-    private func encodePresent(_ submission: Submission, source: ResourceID, surface id: UInt32, callback: (@Sendable () -> Void)?) async throws {
+    private func encodePresent(
+        _ submission: Submission, source: ResourceID, surface id: UInt32,
+        callback: (@Sendable () -> Void)?, limit: Int = 1
+    ) async throws {
         try requireActive()
         #if canImport(Metal) && canImport(QuartzCore)
         guard let surface = surfaces[id] else { throw GPUError.unsupported("Metal backend does not have the requested surface") }
-        guard presentingSurface == nil else { throw GPUError.validation("Metal device already has a pending frame") }
+        guard presentationCount < limit else { throw GPUError.validation("Metal device is at its pending presentation limit") }
         guard submission.resources.contains(source), let texture = textures[source],
               texture.descriptor.format.isNormalizedColor, texture.descriptor.sampleCount == 1,
               texture.descriptor.dimension == .d2, texture.descriptor.arrayLayerCount == 1,
@@ -65,11 +75,15 @@ extension MetalDevice: PipelinedPresentationBackendDevice {
             throw GPUError.validation("Unpinned or invalid Metal presentation source")
         }
         let descriptor = texture.descriptor
-        presentingSurface = id
+        presentingSurfaces[id, default: 0] += 1
         defer {
-            presentingSurface = nil
-            surfaceRetirement?.resume()
-            surfaceRetirement = nil
+            let remaining = presentingSurfaces[id, default: 1] - 1
+            if remaining == 0 {
+                presentingSurfaces.removeValue(forKey: id)
+                surfaceRetirements.removeValue(forKey: id)?.resume()
+            } else {
+                presentingSurfaces[id] = remaining
+            }
             let waiters = pendingPresents
             pendingPresents.removeAll()
             for waiter in waiters { waiter.resume() }

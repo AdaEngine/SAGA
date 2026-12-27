@@ -17,6 +17,9 @@ public final class MetalPresentationSurface {
     private let layer: CAMetalLayer
     private let onPresented: (@MainActor @Sendable (MetalPresentedFrame) -> Void)?
     private var attached = false
+    #if os(macOS)
+    private var previousDrawableCount: Int?
+    #endif
 
     public init(layer: CAMetalLayer, onPresented: (@MainActor @Sendable (MetalPresentedFrame) -> Void)? = nil) {
         self.layer = layer
@@ -30,9 +33,19 @@ public final class MetalPresentationSurface {
         layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true
         layer.allowsNextDrawableTimeout = true
+        #if os(macOS)
+        previousDrawableCount = layer.maximumDrawableCount
+        layer.maximumDrawableCount = 2
+        #endif
     }
 
     func detach() {
+        #if os(macOS)
+        if let previousDrawableCount {
+            layer.maximumDrawableCount = previousDrawableCount
+            self.previousDrawableCount = nil
+        }
+        #endif
         attached = false
         layer.device = nil
     }
