@@ -118,7 +118,9 @@ extension MetalDevice {
         guard let depth else {
             return pipeline.depthState == nil && state.depth == nil
         }
-        let supportedDepthColor = color.descriptor.format == .r32Float || color.descriptor.format == .rgba32Float
+        let format = color.descriptor.format
+        let unorm8 = format == .bgra8Unorm || format == .rgba8Unorm
+        let supportedDepthColor = unorm8 || format == .r32Float || format == .rgba32Float
         guard !additionalColors.isEmpty || supportedDepthColor,
               let attachment = textures[depth.texture],
               attachment.descriptor.sampleCount == 1,
@@ -128,8 +130,10 @@ extension MetalDevice {
               state.depth != nil
         else { return false }
         switch attachment.descriptor.format {
+        case .depth16Unorm, .depth24Plus:
+            return unorm8 && depth.stencil == nil
         case .depth32Float:
-            return !additionalColors.isEmpty && depth.stencil == nil
+            return (unorm8 || !additionalColors.isEmpty) && depth.stencil == nil
         case .depth24PlusStencil8, .depth32FloatStencil8:
             guard let stencil = depth.stencil else { return false }
             return stencil.storeAction == .store && stencil.loadAction != .readOnly
