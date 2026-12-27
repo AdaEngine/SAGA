@@ -219,8 +219,8 @@ public final class MetalDevice: ComputeAccelerationStructureBackendDevice, Prese
     var meshPipelines: [ResourceID: MeshState] = [:]
     var surfacePipeline: (any MTLRenderPipelineState)?
     var pendingPresents: [CheckedContinuation<Void, Never>] = []
-    var presentingSurface: UInt32?
-    var surfaceRetirement: CheckedContinuation<Void, Never>?
+    var presentingSurfaces: [UInt32: Int] = [:]
+    var surfaceRetirements: [UInt32: CheckedContinuation<Void, Never>] = [:]
     var indexValidator: MetalIndexValidator?
     var dispatchValidator: MetalDispatchValidator?
     var meshDispatchValidator: MetalDispatchValidator?

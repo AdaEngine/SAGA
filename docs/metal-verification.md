@@ -77,6 +77,21 @@ Validated batches of byte uploads to shared Metal buffers can execute without a
 staging command buffer. They validate every range before applying overlapping writes
 in command order.
 
+## Pipelined window presentation on macOS
+
+The ordered device queue admits the next presentation after the prior Metal
+command buffer commits. Up to two presentations can await GPU retirement on
+the device. A third waits for capacity. Each source and drawable stays retained
+through its own GPU completion. An attached macOS layer limits its native
+drawable pool to two. Removing a surface restores the layer's previous setting
+after the last presentation on that surface retires.
+
+The presentation tests hold GPU retirement to verify FIFO order, resize with
+two pending presents, and closure while another surface continues presenting.
+Run them with `swift test --no-parallel --filter metalPresent`. The
+`SAGAMetalWindowDiagnostic --smoke` executable checks window presentation and
+pixel readback across a resize on macOS.
+
 ## Reproduce
 
 Native:

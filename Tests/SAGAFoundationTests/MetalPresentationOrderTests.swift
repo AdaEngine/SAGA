@@ -7,8 +7,12 @@ import SAGATypes
 import Testing
 
 @MainActor
-@Test func metalPresentAdmitsCommandsBeforeRetirementButQueuesTheNextPresent() async throws {
-    let backend = try MetalBackend.makeDevice(surface: MetalPresentationSurface(layer: CAMetalLayer()))
+@Test func metalPresentAdmitsCommandsAndBoundsPendingPresentations() async throws {
+    let layer = CAMetalLayer()
+    let backend = try MetalBackend.makeDevice(surface: MetalPresentationSurface(layer: layer))
+    #if os(macOS)
+    #expect(layer.maximumDrawableCount == 2)
+    #endif
     let device = try await Device.make(backend: backend)
     let pending = BackendCompletion()
     let release = Gate()
@@ -24,16 +28,27 @@ import Testing
         try await pending.wait(timeout: .seconds(5))
         let draw = try await device.submitCommands([.write(buffer: buffer, offset: 0, words: [3])])
         let second = try await device.present(target)
+        #if os(macOS)
+        let third = try await device.present(target)
+        let expected = 3
+        #else
+        let expected = 2
+        #endif
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while backend.resourceCountsForTesting().batches < 2, ContinuousClock.now < deadline {
+        while (backend.resourceCountsForTesting().batches < expected || backend.pendingPresents.isEmpty), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(1))
         }
         let queued = backend.resourceCountsForTesting().batches
+        let waiting = backend.pendingPresents.count
         await release.release()
-        #expect(queued == 2)
+        #expect(queued == expected)
+        #expect(waiting == 1)
         try await first.wait()
         _ = try await draw.wait()
         try await second.wait()
+        #if os(macOS)
+        try await third.wait()
+        #endif
         await device.close()
     } catch {
         await release.release()
