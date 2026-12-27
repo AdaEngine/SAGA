@@ -288,6 +288,9 @@
     "Sources/SAGAMetal/MetalDeviceSubmission.swift": [
       "Darwin"
     ],
+    "Sources/SAGAMetal/MetalDrawableAcquisition.swift": [
+      "Dispatch"
+    ],
     "Sources/SAGAVulkan/VulkanExtensionRequest.swift": [
       "os",
       "Synchronization"
@@ -301,6 +304,9 @@
     "Tests/SAGAFoundationTests/D3D12ComputeTests.swift": [
       "Foundation",
       "WinSDK"
+    ],
+    "Tests/SAGAFoundationTests/MetalPresentationOrderTests.swift": [
+      "Dispatch"
     ],
     "Tests/SAGAFoundationTests/VulkanComputeTests.swift": [
       "Foundation",
@@ -331,6 +337,13 @@
     ".linkedLibrary(\"m\", .when(platforms: [.linux]))"
   ],
   "native_abi_exceptions": {
+    "Sources/SAGAMetal/MetalDrawableAcquisition.swift": {
+      "sha256": "94034535cc7380990f5a167e34f5df7e93bf52128be5a262d51f49dfa610436a",
+      "patterns": [
+        "@unchecked\\s+Sendable"
+      ],
+      "reason": "The macOS worker invokes only CAMetalLayer.nextDrawable. The main actor serializes requests, configures the layer and delays detach until the pending presentation retires."
+    },
     "Sources/SAGAD3D12/D3D12Render.swift": {
       "sha256": "e16b1751df8fac120fbc3abf8d4d987a75a64dc9b97fc93913ae4814952898d7",
       "patterns": [
