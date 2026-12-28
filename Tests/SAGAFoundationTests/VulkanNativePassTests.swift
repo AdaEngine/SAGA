@@ -75,6 +75,29 @@ private typealias FillBuffer = @convention(c) (UInt, UInt64, UInt64, UInt64, UIn
     } catch { await device.close(); throw error }
 }
 
+@Test func androidPresentationLeavesUnrotatedBlitsToTheCompositor() {
+    let phone = VulkanSurfaceTarget.android(window: 1)
+    for rotation: UInt32 in [1, 2, 4, 8] {
+        #expect(phone.presentationTransform(supported: 15, current: rotation) == 1)
+    }
+    #expect(phone.presentationTransform(supported: 2, current: 2) == 2)
+    #expect(!phone.invalidatesSwapchain(after: VK.success))
+    #expect(!phone.invalidatesSwapchain(after: VKPresent.suboptimal))
+    #expect(phone.invalidatesSwapchain(after: VKPresent.outOfDate))
+    #expect(phone.invalidatesSwapchain(after: VK.deviceLost))
+    let vertical = (width: UInt32(1080), height: UInt32(2424))
+    let horizontal = (width: vertical.height, height: vertical.width)
+    #expect(phone.needsOrientedExtent(reported: vertical, source: horizontal, supported: 15))
+    #expect(phone.needsOrientedExtent(reported: horizontal, source: vertical, supported: 15))
+    #expect(!phone.needsOrientedExtent(reported: horizontal, source: horizontal, supported: 15))
+    #expect(!phone.needsOrientedExtent(reported: (0, 0), source: horizontal, supported: 15))
+    #expect(!phone.needsOrientedExtent(reported: vertical, source: horizontal, supported: 2))
+    let desktop = VulkanSurfaceTarget.wayland(display: 1, surface: 1)
+    #expect(!desktop.needsOrientedExtent(reported: vertical, source: horizontal, supported: 15))
+    #expect(desktop.presentationTransform(supported: 15, current: 8) == 8)
+    #expect(desktop.invalidatesSwapchain(after: VKPresent.suboptimal))
+}
+
 @Test func latestSurfaceFrameUsesOnlySupportedModesAndImageCounts() {
     var info = VkSwapchainCreateInfoKHR()
     let fifo = VKPresent.preferredMode([2], fifoLatestReadyEnabled: true)

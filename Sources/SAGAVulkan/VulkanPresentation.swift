@@ -21,6 +21,29 @@ public enum VulkanSurfaceTarget: Sendable {
     /// An `ANativeWindow*` retained by the caller until the Vulkan surface is removed.
     case android(window: UInt)
 
+    /// The offscreen blit carries the app's logical orientation. Android's compositor
+    /// must apply the display rotation if identity is a supported pre-transform.
+    func presentationTransform(supported: UInt32, current: UInt32) -> UInt32 {
+        let identity: UInt32 = 1 // VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+        if case .android = self, supported & identity != 0 { return identity }
+        return current
+    }
+
+    func invalidatesSwapchain(after result: VkResult) -> Bool {
+        // Android can report suboptimal on every compositor-rotated frame.
+        // prepare() checks both the extent and display transform before each acquire.
+        if case .android = self, result == VKPresent.suboptimal { return false }
+        return result != VK.success
+    }
+
+    func needsOrientedExtent(reported: (width: UInt32, height: UInt32),
+                             source: (width: UInt32, height: UInt32), supported: UInt32) -> Bool {
+        guard case .android = self, supported & 1 != 0,
+              reported.width > 0, reported.height > 0, source.width > 0, source.height > 0 else { return false }
+        return (reported.width > reported.height && source.width < source.height)
+            || (reported.width < reported.height && source.width > source.height)
+    }
+
     var instanceExtension: String {
         switch self {
         case .win32: "VK_KHR_win32_surface"
@@ -223,7 +246,7 @@ struct VulkanPresentationFunctions: Sendable {
 final class VulkanPresenter {
     let functions: VulkanPresentationFunctions
     let surface: UInt64
-    private let target: VulkanSurfaceTarget
+    fileprivate let target: VulkanSurfaceTarget
     private let onPresentationRetryChanged: (@Sendable (Bool) -> Void)?
     private(set) var swapchain: UInt64 = 0
     private(set) var rebuilds = 0
@@ -236,6 +259,7 @@ final class VulkanPresenter {
     var usesMailbox: Bool { presentMode == VKPresent.mailbox }
     var usesImmediate: Bool { presentMode == VKPresent.immediate }
     private var wantSRGB = false
+    private var displayTransform: UInt32 = 0
     private var formatCandidates: [(format: UInt32, colorSpace: UInt32)] = []
 
     init(
@@ -309,13 +333,21 @@ final class VulkanPresenter {
         let queried = capabilities.withUnsafeMutableBytes { functions.getSurfaceCapabilities(adapter.physical, surface, $0.baseAddress!) }
         try vulkanCheck(queried, "surface capability query")
         var current = (width: capabilities[2], height: capabilities[3])
-        if case .wayland = target, current.width == UInt32.max, current.height == UInt32.max {
-            // Wayland leaves swapchain sizing to the client. A zero extent still means no drawable area.
+        // Android can report the previous buffer geometry after a quarter turn.
+        // Match the native window's new orientation instead of resampling through a portrait buffer.
+        let clientSized: Bool
+        if case .wayland = target {
+            clientSized = current.width == UInt32.max && current.height == UInt32.max
+        } else {
+            clientSized = target.needsOrientedExtent(reported: current, source: sourceExtent, supported: capabilities[9])
+        }
+        if clientSized {
             current = (min(max(sourceExtent.width, capabilities[4]), capabilities[6]),
                        min(max(sourceExtent.height, capabilities[5]), capabilities[7]))
         }
         guard current.width > 0, current.height > 0, current.width < UInt32.max, current.height < UInt32.max else { return false }
-        if swapchain != 0, current == extent, srgb == wantSRGB { return true }
+        let currentTransform = capabilities[10]
+        if swapchain != 0, current == extent, srgb == wantSRGB, displayTransform == currentTransform { return true }
         let device = native.device
         try vulkanCheck(native.f.deviceWaitIdle(device), "wait for swapchain recreation")
         let old = swapchain
@@ -330,7 +362,7 @@ final class VulkanPresenter {
         info.imageExtentWidth = current.width
         info.imageExtentHeight = current.height
         info.imageUsage = VKPresent.usageTransferDestination
-        info.preTransform = capabilities[10]
+        info.preTransform = target.presentationTransform(supported: capabilities[9], current: currentTransform)
         let alpha = capabilities[11]
         info.compositeAlpha = alpha & 1 != 0 ? 1 : (alpha & 2 != 0 ? 2 : (alpha & 4 != 0 ? 4 : 8))
         info.oldSwapchain = old
@@ -367,6 +399,7 @@ final class VulkanPresenter {
         swapchain = created
         rebuilds += 1
         extent = current
+        displayTransform = currentTransform
         wantSRGB = srgb
         return true
     }
@@ -624,7 +657,7 @@ extension VulkanDevice: PresentationBackendDevice {
         }
         try await waitForBatch(batch)
         releaseBatch(batch, recycle: true)
-        if result != VK.success, presenter.rebuilds == generation, presenter.swapchain == acquiredSwapchain {
+        if presenter.target.invalidatesSwapchain(after: result), presenter.rebuilds == generation, presenter.swapchain == acquiredSwapchain {
             // On some failures the presentation wait was never queued and renderDone stays signaled.
             presenter.invalidate()
         }

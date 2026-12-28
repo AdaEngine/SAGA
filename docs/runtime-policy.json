@@ -390,7 +390,7 @@
       "reason": "System Vulkan entry points resolved at runtime and cast to typed C ABI, per add-vulkan-and-direct3d-native-backends ADR; not a shader compiler bridge."
     },
     "Sources/SAGAVulkan/VulkanPresentation.swift": {
-      "sha256": "b64ea17371dc8ce3ed743e7a3495328269a4523a041e428e967d01f7bd2b9eb9",
+      "sha256": "2877316dd0e94005f7cb43459381c74bc2c3257e8b4321e398b6d341b3b5b80f",
       "patterns": [
         "unsafeBitCast\\b"
       ],
@@ -470,7 +470,7 @@
       "reason": "System Vulkan entry points resolved at runtime and cast to typed C ABI, per add-vulkan-and-direct3d-native-backends ADR; not a shader compiler bridge."
     },
     "Tests/SAGAFoundationTests/VulkanNativePassTests.swift": {
-      "sha256": "e5fb85a55a94f01f41cd6d94f76b86523656386ca787144bef7a4c7f2bf9e14b",
+      "sha256": "5a4f0aa7f2bec9a6a8e9269e83241397c360c37573a807b9764e6874df859f28",
       "patterns": [
         "@unchecked\\s+Sendable",
         "unsafeBitCast\\b"
