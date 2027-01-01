@@ -8,3 +8,7 @@ public protocol AccelerationStructureBackendDevice: BackendDevice {
 
 /// Backend can bind top-level acceleration structures to compute pipelines.
 public protocol ComputeAccelerationStructureBackendDevice: ComputeBackendDevice, AccelerationStructureBackendDevice {}
+
+/// The native queue orders acceleration structure builds and reads with its other commands.
+/// The device still publishes a build and replaces its dependency pins only after retirement.
+package protocol PipelinedAccelerationBackendDevice: ComputeAccelerationStructureBackendDevice, PipelinedCommandBackendDevice {}

@@ -229,6 +229,16 @@ extension VulkanDevice: RenderBackendDevice {
         var layer: UInt32 = 0
     }
 
+    typealias NativeIndexDraw = (buffer: UInt64, offset: UInt64, type: UInt32, count: UInt32, first: UInt32, baseVertex: Int32)
+
+    /// A direct draw that changes only the geometry and instance range.
+    struct IndexedGeometry {
+        let vertices: [(buffer: UInt64, offset: UInt64)]
+        let index: NativeIndexDraw
+        let instances: UInt32
+        let firstInstance: UInt32
+    }
+
     struct RenderPlan {
         var pipeline: RenderPipelineState
         var image: UInt64
@@ -246,7 +256,8 @@ extension VulkanDevice: RenderBackendDevice {
         var scissor: VkRect2D
         var blendConstant: [Float]
         var immediates: [UInt32]
-        var indexed: (buffer: UInt64, offset: UInt64, type: UInt32, count: UInt32, first: UInt32, baseVertex: Int32)?
+        var indexed: NativeIndexDraw?
+        var following: [IndexedGeometry] = []
         var depth: DepthTarget?
         var indirect: (source: UInt64, offset: UInt64, slot: Int)?
         var indirectArguments: (buffer: UInt64, offset: UInt64)?
@@ -270,11 +281,17 @@ extension VulkanDevice: RenderBackendDevice {
             readOnlyShaderBindings && indirect == nil && occlusion == nil && meshGroups == nil
         }
 
+        var canLoadSharedPass: Bool {
+            guard canShareRenderPass, clear == nil, extraColors.allSatisfy({ $0.clear == nil }) else { return false }
+            guard let depth else { return true }
+            return depth.loadOp == 0 && (depth.aspect & VK.Depth.aspectStencil == 0 || depth.stencilLoadOp == 0)
+        }
+
         func continuesRenderPass(_ first: RenderPlan) -> Bool {
-            guard canShareRenderPass, clear == nil, image == first.image, format == first.format,
+            guard canLoadSharedPass, image == first.image, format == first.format,
                   mipLevel == first.mipLevel, layer == first.layer, extent == first.extent,
                   extraColors.elementsEqual(first.extraColors, by: { next, previous in
-                      next.clear == nil && next.location == previous.location && next.image == previous.image
+                      next.location == previous.location && next.image == previous.image
                           && next.format == previous.format && next.mipLevel == previous.mipLevel && next.layer == previous.layer
                   }) else { return false }
             switch (depth, first.depth) {
@@ -282,7 +299,6 @@ extension VulkanDevice: RenderBackendDevice {
             case let (next?, previous?):
                 return next.image == previous.image && next.format == previous.format && next.aspect == previous.aspect
                     && next.mipLevel == previous.mipLevel && next.layer == previous.layer
-                    && next.loadOp == 0 && (next.aspect & VK.Depth.aspectStencil == 0 || next.stencilLoadOp == 0)
             default: return false
             }
         }
@@ -862,6 +878,24 @@ extension VulkanDevice: RenderBackendDevice {
 
     // MARK: Command planning
 
+    private func vertexTargets(
+        _ vertexBuffers: [VertexBufferBinding], count: Int
+    ) throws -> [(buffer: UInt64, offset: UInt64)] {
+        // Each live Vulkan buffer has a non-null handle. Equal counts and unique
+        // in-range slots guarantee the dense array is complete without a second copy.
+        guard vertexBuffers.count == count else { throw GPUError.validation("Missing Vulkan vertex buffer binding") }
+        var vertexTargets: [(buffer: UInt64, offset: UInt64)] = Array(repeating: (0, 0), count: count)
+        for (index, binding) in vertexBuffers.enumerated() {
+            let slot = Int(binding.slot ?? UInt32(index))
+            guard slot < vertexTargets.count, vertexTargets[slot].buffer == 0, let buffer = buffers[binding.buffer],
+                  binding.offset % 4 == 0, binding.offset <= buffer.descriptor.size else {
+                throw GPUError.validation("Invalid Vulkan vertex buffer binding")
+            }
+            vertexTargets[slot] = (buffer.native.handle, binding.offset)
+        }
+        return vertexTargets
+    }
+
     func planRender(_ command: BufferCommand, totals: inout DescriptorTotals) throws -> RenderPlan {
         guard case .render(let pipeline, let target, let colorLoad, let vertexCount, let vertexBuffers, let firstVertex,
                            let instances, let uniforms, let sampledTextures, let samplers, let mipLevel, let depthSlice,
@@ -971,16 +1005,7 @@ extension VulkanDevice: RenderBackendDevice {
             textureResources: sampledTextures, samplerResources: samplers,
             externalSlots: state.externalTextureSlots, accelerationSlots: state.accelerationSlots,
             accelerationResources: sampledTextures, additionalBuffers: uniforms, renderPipeline: pipeline.id, totals: &totals)
-        var vertexTargets: [(buffer: UInt64, offset: UInt64)?] = Array(repeating: nil, count: pipeline.vertexBuffers.count)
-        for (index, binding) in vertexBuffers.enumerated() {
-            let slot = Int(binding.slot ?? UInt32(index))
-            guard slot < vertexTargets.count, vertexTargets[slot] == nil, let buffer = buffers[binding.buffer],
-                  binding.offset % 4 == 0, binding.offset <= buffer.descriptor.size else {
-                throw GPUError.validation("Invalid Vulkan vertex buffer binding")
-            }
-            vertexTargets[slot] = (buffer.native.handle, binding.offset)
-        }
-        guard vertexTargets.allSatisfy({ $0 != nil }) else { throw GPUError.validation("Missing Vulkan vertex buffer binding") }
+        let vertices = try vertexTargets(vertexBuffers, count: pipeline.vertexBuffers.count)
         var clear: (UInt32, UInt32, UInt32, UInt32)?
         if case .clear(let color) = colorLoad {
             guard color.isValid(for: pipeline.colorFormat ?? .rgba8Unorm) else { throw GPUError.validation("Invalid clear color") }
@@ -1015,15 +1040,18 @@ extension VulkanDevice: RenderBackendDevice {
             && pipeline.sampleCount == 1 && pipeline.multiviewMask == nil && texture.descriptor.dimension == .d2
             && pipeline.storageBuffers.allSatisfy(\.isReadOnly) && pipeline.externalTextureBindings.isEmpty
             && pipeline.accelerationStructureBindings.isEmpty
-            && sampledTextures.values.allSatisfy { resource in
-                guard let sampled = self.texture(for: resource) else { return false }
-                return sampled.image != texture.image && sampled.image != depthTarget?.image
-                    && !extraTargets.contains(where: { $0.image == sampled.image })
+            // planBindings already resolved each sampled view to its backing image.
+            // Compare those native handles so different views still alias their target.
+            && sampledTextures.count == state.sampledTextureSlots.count
+            && writes.allSatisfy { write in
+                guard write.type == VK.DescriptorType.sampledImage else { return true }
+                return write.image != texture.image && write.image != depthTarget?.image
+                    && !extraTargets.contains(where: { $0.image == write.image })
             }
         return RenderPlan(
             pipeline: state, image: texture.image, format: texture.format.vk, mipLevel: mipLevel + texture.baseMip,
             extent: (extent.width, extent.height), clear: clear, writes: writes,
-            vertexBuffers: vertexTargets.map { $0! }, vertexCount: vertexCount, firstVertex: firstVertex,
+            vertexBuffers: vertices, vertexCount: vertexCount, firstVertex: firstVertex,
             instanceCount: instances.count, firstInstance: instances.first, viewport: viewport, scissor: scissor,
             blendConstant: [Float(blendConstant.red), Float(blendConstant.green), Float(blendConstant.blue),
                             Float(blendConstant.alpha)],
@@ -1289,16 +1317,48 @@ extension VulkanDevice {
                                    UInt32($0.count), $0.baseAddress!)
             }
         }
-        if !plan.vertexBuffers.isEmpty, previous?.vertexBuffers.elementsEqual(plan.vertexBuffers, by: {
-            $0.buffer == $1.buffer && $0.offset == $1.offset
-        }) != true {
-            let handles = plan.vertexBuffers.map(\.buffer)
-            let offsets = plan.vertexBuffers.map(\.offset)
-            handles.withUnsafeBufferPointer { h in
-                offsets.withUnsafeBufferPointer { o in
-                    g.cmdBindVertexBuffers(commandBuffer, 0, UInt32(h.count), h.baseAddress!, o.baseAddress!)
+        func bindVertices(_ vertices: [(buffer: UInt64, offset: UInt64)], after prior: [(buffer: UInt64, offset: UInt64)]?) {
+            guard !vertices.isEmpty else { return }
+            // Adjacent rigid draws commonly replace only the mesh at slot zero.
+            // Keep unchanged instance data bound and avoid two per-draw arrays.
+            var start = 0, end = vertices.count
+            if let prior, vertices.count == prior.count {
+                while start < end, vertices[start] == prior[start] { start += 1 }
+                while start < end, vertices[end - 1] == prior[end - 1] { end -= 1 }
+            }
+            if end == start + 1 {
+                var handle = vertices[start].buffer
+                var offset = vertices[start].offset
+                g.cmdBindVertexBuffers(commandBuffer, UInt32(start), 1, &handle, &offset)
+            } else if start < end {
+                let count = end - start
+                withUnsafeTemporaryAllocation(of: UInt64.self, capacity: count * 2) { scratch in
+                    for i in 0..<count {
+                        scratch[i] = vertices[start + i].buffer
+                        scratch[count + i] = vertices[start + i].offset
+                    }
+                    g.cmdBindVertexBuffers(commandBuffer, UInt32(start), UInt32(count),
+                                           scratch.baseAddress!, scratch.baseAddress! + count)
                 }
             }
+        }
+        let last = previous?.following.last
+        bindVertices(plan.vertexBuffers, after: last?.vertices ?? previous?.vertexBuffers)
+        // A zero-instance direct draw does not establish a known index binding.
+        var bound: NativeIndexDraw?
+        if let last {
+            if last.instances > 0 { bound = last.index }
+        } else if let previous, previous.indirectArguments != nil || previous.instanceCount > 0 {
+            bound = previous.indexed
+        }
+        func bindIndex(_ index: NativeIndexDraw) {
+            if bound?.buffer != index.buffer || bound?.offset != index.offset || bound?.type != index.type {
+                g.cmdBindIndexBuffer(commandBuffer, index.buffer, index.offset, index.type)
+                bound = index
+            }
+        }
+        if let index = plan.indexed, plan.indirectArguments != nil || plan.instanceCount > 0 {
+            bindIndex(index)
         }
         if let occlusion = plan.occlusion { g.cmdBeginQuery(commandBuffer, occlusion.pool, occlusion.index, 0) }
         if plan.meshGroups != nil, let arguments = plan.indirectArguments, let drawIndirect = native.drawMeshTasksIndirect {
@@ -1308,8 +1368,7 @@ extension VulkanDevice {
         } else if let arguments = plan.indirectArguments {
             let draws = plan.multi?.count.maximum ?? 1
             let stride = UInt32(plan.multi?.stride ?? (plan.indexed == nil ? 16 : 20))
-            if let indexed = plan.indexed {
-                g.cmdBindIndexBuffer(commandBuffer, indexed.buffer, indexed.offset, indexed.type)
+            if plan.indexed != nil {
                 if let count = plan.multi?.countBuffer, let draw = native.drawIndexedIndirectCount {
                     draw(commandBuffer, arguments.buffer, arguments.offset, count.buffer, count.offset, draws, stride)
                 } else {
@@ -1322,13 +1381,23 @@ extension VulkanDevice {
             }
         } else if plan.instanceCount > 0 {
             if let indexed = plan.indexed {
-                g.cmdBindIndexBuffer(commandBuffer, indexed.buffer, indexed.offset, indexed.type)
                 if indexed.count > 0 {
                     g.cmdDrawIndexed(commandBuffer, indexed.count, plan.instanceCount, indexed.first, indexed.baseVertex,
                                      plan.firstInstance)
                 }
             } else if plan.vertexCount > 0 {
                 g.cmdDraw(commandBuffer, plan.vertexCount, plan.instanceCount, plan.firstVertex, plan.firstInstance)
+            }
+        }
+        var priorVertices = plan.vertexBuffers
+        for draw in plan.following {
+            bindVertices(draw.vertices, after: priorVertices)
+            priorVertices = draw.vertices
+            guard draw.instances > 0 else { continue }
+            let index = draw.index
+            bindIndex(index)
+            if index.count > 0 {
+                g.cmdDrawIndexed(commandBuffer, index.count, draw.instances, index.first, index.baseVertex, draw.firstInstance)
             }
         }
         if let occlusion = plan.occlusion { g.cmdEndQuery(commandBuffer, occlusion.pool, occlusion.index) }
@@ -1356,15 +1425,33 @@ extension VulkanDevice {
 }
 
 extension VulkanDevice {
-    /// Plans `renderIndexed` by reusing the ordinary render planner, then attaching the index buffer.
+    private func indexDraw(_ binding: IndexBufferBinding, draw: IndexedDraw) throws -> NativeIndexDraw {
+        guard let buffer = buffers[binding.buffer], binding.offset % UInt64(binding.format.byteSize) == 0,
+              binding.offset <= buffer.descriptor.size else {
+            throw GPUError.validation("Invalid Vulkan index buffer")
+        }
+        return (buffer.native.handle, binding.offset, binding.format == .uint16 ? 0 : 1,
+                draw.indexCount, draw.firstIndex, draw.baseVertex)
+    }
+
+    func planIndexedGeometry(_ command: BufferCommand) throws -> IndexedGeometry {
+        guard case .renderIndexed(let pipeline, _, _, let index, let draw, let vertices,
+                                  _, _, _, _, _, _, _, _, _, _, _, _, _) = command else {
+            throw GPUError.validation("Expected an indexed draw")
+        }
+        return try IndexedGeometry(vertices: vertexTargets(vertices, count: pipeline.vertexBuffers.count),
+                                   index: indexDraw(index, draw: draw), instances: draw.instances.count,
+                                   firstInstance: draw.instances.first)
+    }
+
+    /// Plans an indexed draw using the ordinary render planner and its index buffer.
     func planIndexedRender(_ command: BufferCommand, totals: inout DescriptorTotals) throws -> RenderPlan {
         guard case .renderIndexed(let pipeline, let target, let colorLoad, let indexBuffer, let draw, let vertexBuffers,
                                   let uniforms, let textures, let samplers, let mip, let slice, let depth, let resolve,
-                                  let blend, let additional, let raster, let storage, let immediates, let store) = command,
-              let buffer = buffers[indexBuffer.buffer], indexBuffer.offset % UInt64(indexBuffer.format.byteSize) == 0,
-              indexBuffer.offset <= buffer.descriptor.size else {
-            throw GPUError.validation("Invalid Vulkan index buffer")
+                                  let blend, let additional, let raster, let storage, let immediates, let store) = command else {
+            throw GPUError.validation("Expected an indexed draw")
         }
+        let index = try indexDraw(indexBuffer, draw: draw)
         let equivalent = BufferCommand.render(
             pipeline: pipeline, target: target, colorLoad: colorLoad, vertexCount: 0, vertexBuffers: vertexBuffers,
             firstVertex: 0, instances: draw.instances, uniforms: uniforms, textures: textures, samplers: samplers,
@@ -1372,8 +1459,7 @@ extension VulkanDevice {
             additionalColors: additional, raster: raster, storageBuffers: storage, immediates: immediates,
             colorStore: store)
         var plan = try planRender(equivalent, totals: &totals)
-        plan.indexed = (buffer.native.handle, indexBuffer.offset, indexBuffer.format == .uint16 ? 0 : 1,
-                        draw.indexCount, draw.firstIndex, draw.baseVertex)
+        plan.indexed = index
         return plan
     }
 }

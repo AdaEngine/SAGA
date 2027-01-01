@@ -69,6 +69,11 @@ actor RenderTestBackend: PipelinedPresentationBackendDevice {
     }
 }
 
+extension RenderTestBackend: TextureViewBackendDevice {
+    func allocateTextureView(id: ResourceID, texture: ResourceID, mipLevels: Range<UInt32>) {}
+    func destroyTextureView(id: ResourceID) {}
+}
+
 private func makePipeline(_ device: Device, format: TextureFormat = .rgba8Unorm) async throws -> RenderPipeline {
     let compiler = IndependentShaderCompiler()
     let vertex = try compiler.compileRenderStage(.wgsl(triangleProgram), entryPoint: "vertexMain", to: .msl)
@@ -127,6 +132,28 @@ private func makePipeline(_ device: Device, format: TextureFormat = .rgba8Unorm)
             try await device.createRenderPipeline(vertex: vertex, fragment: fragment, colorFormat: .rgba8Unorm)
         }
     }
+    await device.close()
+}
+
+@Test func renderSubmissionPinsTextureViewParentUntilRetirement() async throws {
+    let backend = RenderTestBackend()
+    let device = try await Device.make(backend: backend)
+    let pipeline = try await makePipeline(device)
+    let parent = try await device.createTexture(.init(width: 4, height: 4, format: .rgba8Unorm, usage: .renderAttachment))
+    let view = try await device.createTextureView(texture: parent)
+    let draw = BufferCommand.render(pipeline: pipeline, target: view, clear: .transparentBlack, vertexCount: 3)
+    let ticket = try await device.submitCommands([draw])
+    await backend.started.wait()
+    try await device.destroyTexture(parent)
+    #expect(await backend.textures.contains(parent))
+    await #expect(throws: GPUError.validation("Texture view has a destroyed parent texture")) {
+        try await device.submitCommands([draw])
+    }
+    try await device.destroyTextureView(view)
+    #expect(await backend.textures.contains(parent))
+    await backend.release.release()
+    _ = try await ticket.wait()
+    #expect(await backend.textures.isEmpty)
     await device.close()
 }
 

@@ -6,29 +6,40 @@ import WinSDK
 /// Resources pinned by native submissions that have not yet retired. SAGACore holds the actual
 /// lifetime pins, including the underlying resources of views, until the backend returns.
 struct VulkanSubmissionWindow {
-    static var requested: Bool {
+    static func requested(presentable: Bool) -> Bool {
         #if os(Windows)
         var value = [UInt16](repeating: 0, count: 2)
         let length = "SAGA_VULKAN_PIPELINING".withCString(encodedAs: UTF16.self) {
             GetEnvironmentVariableW($0, &value, UInt32(value.count))
         }
-        return length == 1 && value[0] == 0x31
+        // Windows rendering normally overlaps recording with GPU execution.
+        // Keep compute-only devices serial by default and honor an explicit 0 or 1.
+        return length == 0 ? presentable : length == 1 && value[0] == 0x31
         #else
         false
         #endif
     }
 
-    // Keep a small bound on simultaneously live command pools, staging allocations and fence waits.
+    // At most four command batches plus one presentation copy. The copy pins its
+    // source just like a command list but leaves room to prepare the next frame.
     static let limit = 4
     private var pins: [UInt64: [ResourceID]] = [:]
-    var isFull: Bool { pins.count >= Self.limit }
+    private(set) var presenting: UInt64?
+    var isFull: Bool { pins.count >= Self.limit + (presenting == nil ? 0 : 1) }
 
-    mutating func submitted(fence: UInt64, resources: [ResourceID]) {
-        precondition(!isFull && pins[fence] == nil)
+    mutating func submitted(fence: UInt64, resources: [ResourceID], presentation: Bool = false) {
+        precondition(pins[fence] == nil)
+        if presentation {
+            precondition(presenting == nil)
+            presenting = fence
+        } else {
+            precondition(!isFull)
+        }
         pins[fence] = resources
     }
 
     mutating func retired(fence: UInt64) {
+        if presenting == fence { presenting = nil }
         let removed = pins.removeValue(forKey: fence)
         precondition(removed != nil)
     }

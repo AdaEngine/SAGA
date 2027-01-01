@@ -36,6 +36,9 @@ public struct CommandList: Sendable {
     /// - legacy: `index` into `legacy`.
     package struct Record: Sendable {
         package var kind: Kind
+        /// An adjacent plain indexed draw with the same immutable read-only state.
+        /// Its vertex and index bindings and fetch ranges always remain independent.
+        package fileprivate(set) var followsIndexedDraw = false
         package var index: UInt32 = 0
         package var start: UInt32 = 0
         package var count: UInt32 = 0
@@ -56,7 +59,8 @@ public struct CommandList: Sendable {
     /// Word arrays of write commands, kept by reference so recording a large upload copies nothing.
     package private(set) var writes: [[UInt32]] = []
     package private(set) var legacy: [BufferCommand] = []
-    /// Every resource the commands touch, in order. Duplicates are expected.
+    /// All resources the commands touch. Consecutive draws can share a set of pins.
+    /// Other duplicates are expected.
     package private(set) var resources: [ResourceID] = []
 
     public init() {}
@@ -64,7 +68,14 @@ public struct CommandList: Sendable {
     /// Records `commands`, compacting the ones that have a compact form.
     public init(_ commands: [BufferCommand]) {
         records.reserveCapacity(commands.count)
-        for command in commands { append(command) }
+        // Direct render passes already own exactly the array a legacy list needs.
+        // Keep its storage instead of copying a large enum and its maps for every draw.
+        if commands.count > 1, commands.allSatisfy({ if case .renderIndexed = $0 { true } else { false } }) {
+            legacy = commands
+            for index in commands.indices { recordGeneral(at: index) }
+        } else {
+            for command in commands { append(command) }
+        }
     }
 
     public var count: Int { records.count }
@@ -164,11 +175,24 @@ public struct CommandList: Sendable {
     }
 
     private mutating func appendGeneral(_ command: BufferCommand) {
-        var record = Record(kind: .legacy)
-        record.index = UInt32(legacy.count)
         legacy.append(command)
+        recordGeneral(at: legacy.count - 1)
+    }
+
+    private mutating func recordGeneral(at index: Int) {
+        let command = legacy[index]
+        var record = Record(kind: .legacy)
+        record.index = UInt32(index)
+        if records.last?.kind == .legacy, index > 0,
+           command.reusesIndexedState(of: legacy[index - 1]),
+           case .renderIndexed(_, _, _, let index, _, let vertices, _, _, _, _, _, _, _, _, _, _, _, _, _) = command {
+            record.followsIndexedDraw = true
+            resources.append(index.buffer)
+            for vertex in vertices { resources.append(vertex.buffer) }
+        } else {
+            resources.append(contentsOf: command.resources)
+        }
         records.append(record)
-        resources.append(contentsOf: command.resources)
     }
 
     private mutating func appendDispatch(
@@ -353,5 +377,25 @@ extension CommandList {
         case .legacy:
             for id in legacy[Int(record.index)].resources { try body(id) }
         }
+    }
+}
+
+private extension BufferCommand {
+    /// Compare complete binding ranges, view IDs and attachment operations. No writes
+    /// through storage are allowed here: they could alias the new draw's geometry.
+    func reusesIndexedState(of previous: BufferCommand) -> Bool {
+        guard case .renderIndexed(let pipeline, let target, .load, _, _, let vertices, let uniforms, let textures, let samplers,
+                                  let mip, let slice, let depth, nil, let blend, let additional, let raster, let storage,
+                                  let immediates, .store) = self,
+              case .renderIndexed(let other, let priorTarget, .load, _, _, let priorVertices, let priorUniforms, let priorTextures, let priorSamplers,
+                                  let priorMip, let priorSlice, let priorDepth, nil, let priorBlend, let priorAdditional, let priorRaster,
+                                  let priorStorage, let priorImmediates, .store) = previous else { return false }
+        return pipeline == other && target == priorTarget && mip == priorMip && slice == priorSlice
+            && raster == priorRaster && raster.rateMap == nil && depth == priorDepth && additional == priorAdditional
+            && vertices.elementsEqual(priorVertices, by: { $0.slot == $1.slot })
+            && uniforms == priorUniforms && storage == priorStorage && textures == priorTextures && samplers == priorSamplers
+            && immediates == priorImmediates && blend.channels.elementsEqual(priorBlend.channels, by: { $0.bitPattern == $1.bitPattern })
+            && pipeline.storageBuffers.allSatisfy(\.isReadOnly) && pipeline.storageTextures.isEmpty
+            && pipeline.externalTextureBindings.isEmpty && pipeline.accelerationStructureBindings.isEmpty
     }
 }

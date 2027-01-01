@@ -787,7 +787,7 @@ public actor Device {
             let error = normalize(error); record(error); throw error
         }
         if let pipelined = presentation as? any PipelinedPresentationBackendDevice, pipelined.supportsPipelinedPresentation {
-            let (sequence, completion) = try enqueue([source], pipelines: true) { submission, submitted in
+            let (sequence, completion) = try enqueue(.requested([source]), pipelines: true) { submission, submitted in
                 try await pipelined.present(submission, source: source, surface: surface, onSubmitted: submitted)
             }
             return SubmissionTicket(sequence: sequence, completion: completion)
@@ -821,7 +821,7 @@ public actor Device {
     /// Validates and queues a recorded list. Compact records are validated without rebuilding `BufferCommand` values.
     public func submit(_ list: CommandList) throws -> CommandTicket {
         let commandBackend: any CommandBackendDevice
-        let commandResources = Set(list.resources)
+        var commandResources = Set(list.resources)
         var usesAccelerationTracking = false
         do {
             try Task.checkCancellation()
@@ -867,6 +867,10 @@ public actor Device {
                 case .meshPipeline, nil: break
                 }
             }
+            // The same actor turn validates each direct resource exactly once.
+            // includeTexture also collected the views of all external planes.
+            for planeIDs in externalPlanes.values { commandResources.formUnion(planeIDs) }
+            for view in textureViews.values { commandResources.insert(view.texture) }
             var availableBuilds = builtAccelerationStructures.union(pendingAccelerationBuilds.keys)
             for record in list.records {
                 if record.kind != .legacy {
@@ -940,7 +944,8 @@ public actor Device {
                                      maxTaskWorkgroupTotalCount: capabilities.maxTaskWorkgroupTotalCount,
                                      maxTaskWorkgroupsPerDimension: capabilities.maxTaskWorkgroupsPerDimension,
                                      maxMeshWorkgroupTotalCount: capabilities.maxMeshWorkgroupTotalCount,
-                                     maxMeshWorkgroupsPerDimension: capabilities.maxMeshWorkgroupsPerDimension)
+                                     maxMeshWorkgroupsPerDimension: capabilities.maxMeshWorkgroupsPerDimension,
+                                     followsIndexedDraw: record.followsIndexedDraw)
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -949,12 +954,12 @@ public actor Device {
         }
         if !usesAccelerationTracking {
             if let pipelined = commandBackend as? any PipelinedCommandBackendDevice, pipelined.supportsPipelinedCommands {
-                let (sequence, completion) = try enqueue(Array(commandResources), pipelines: true) { submission, submitted in
+                let (sequence, completion) = try enqueue(.validated(commandResources), pipelines: true) { submission, submitted in
                     try await pipelined.submitCommandList(submission.markingCommandsValidated(), list: list, onSubmitted: submitted)
                 }
                 return CommandTicket(sequence: sequence, completion: completion)
             }
-            let (sequence, completion) = try enqueue(Array(commandResources)) { submission in
+            let (sequence, completion) = try enqueue(.validated(commandResources), pipelines: false) { submission, _ in
                 try await commandBackend.submitCommandList(submission.markingCommandsValidated(), list: list)
             }
             return CommandTicket(sequence: sequence, completion: completion)
@@ -967,17 +972,24 @@ public actor Device {
             default: return nil
             }
         })
-        let (sequence, completion) = try enqueue(Array(commandResources)) { submission in
-            // Every command passed the shared validator against these pinned resources above.
-            try await self.submitAccelerationCommands(submission.markingCommandsValidated(), list: list,
-                                                      builds: buildDestinations, backend: commandBackend)
+        let queue = commandBackend as? any PipelinedAccelerationBackendDevice
+        let pipelines = queue?.supportsPipelinedCommands == true
+        // A pending build may fail. Wait for its result before rechecking dependencies.
+        // Once this list reaches the native queue, independent work can follow it.
+        let priorBuilds = pipelines && !pendingAccelerationBuilds.isEmpty ? tail : nil
+        let (sequence, completion) = try enqueue(.validated(commandResources), pipelines: pipelines) { submission, submitted in
+            await priorBuilds?()
+            return try await self.submitAccelerationCommands(
+                submission.markingCommandsValidated(), list: list, builds: buildDestinations,
+                backend: commandBackend, onSubmitted: pipelines ? submitted : nil)
         }
         for id in buildDestinations { pendingAccelerationBuilds[id, default: 0] += 1 }
         return CommandTicket(sequence: sequence, completion: completion)
     }
 
     private func submitAccelerationCommands(
-        _ submission: Submission, list: CommandList, builds: Set<ResourceID>, backend: any CommandBackendDevice
+        _ submission: Submission, list: CommandList, builds: Set<ResourceID>, backend: any CommandBackendDevice,
+        onSubmitted: (@Sendable () -> Void)?
     ) async throws -> [[UInt32]] {
         defer {
             for id in builds {
@@ -985,6 +997,7 @@ public actor Device {
                 else { pendingAccelerationBuilds.removeValue(forKey: id) }
             }
         }
+        try requireActive()
         var available = builtAccelerationStructures
         for command in list.legacyCommands where !command.skipsAccelerationTracking {
             let pass = command.recordedPass.command
@@ -1007,7 +1020,12 @@ public actor Device {
             }
         }
         builtAccelerationStructures.subtract(builds)
-        let result = try await backend.submitCommandList(submission, list: list)
+        let result: [[UInt32]]
+        if let onSubmitted, let queue = backend as? any PipelinedAccelerationBackendDevice {
+            result = try await queue.submitCommandList(submission, list: list, onSubmitted: onSubmitted)
+        } else {
+            result = try await backend.submitCommandList(submission, list: list)
+        }
         var replacementDependencies: [ResourceID: Set<ResourceID>] = [:]
         for command in list.legacyCommands where !command.skipsAccelerationTracking {
             if case .buildTopLevelAccelerationStructure(let destination, let instances) = command.recordedPass.command {
@@ -1028,28 +1046,38 @@ public actor Device {
     private func enqueue<Result: Sendable>(
         _ ids: [ResourceID], operation: @escaping @Sendable (Submission) async throws -> Result
     ) throws -> (UInt64, Task<Result, Error>) {
-        try enqueue(ids, pipelines: false) { submission, _ in try await operation(submission) }
+        try enqueue(.requested(ids), pipelines: false) { submission, _ in try await operation(submission) }
+    }
+
+    private enum SubmissionResources {
+        case requested([ResourceID])
+        /// Validated on this actor without suspending, including view parents and external planes.
+        case validated(Set<ResourceID>)
     }
 
     private func enqueue<Result: Sendable>(
-        _ ids: [ResourceID], pipelines: Bool,
+        _ inputs: SubmissionResources, pipelines: Bool,
         operation: @escaping @Sendable (Submission, @escaping @Sendable () -> Void) async throws -> Result
     ) throws -> (UInt64, Task<Result, Error>) {
         do {
             try Task.checkCancellation()
             try requireActive()
-            for id in ids { try requireGPUResource(id) }
+            let unique: [ResourceID]
+            switch inputs {
+            case let .validated(pins):
+                unique = pins.sorted { $0.serial < $1.serial }
+            case let .requested(ids):
+                for id in ids { try requireGPUResource(id) }
+                if ids.count == 1, resources[ids[0]]?.descriptor.buffer != nil {
+                    unique = ids
+                } else {
+                    let planes = ids.flatMap { resources[$0]?.descriptor.externalPlanes ?? [] }
+                    let parents = (ids + planes).compactMap { resources[$0]?.descriptor.textureView?.texture }
+                    unique = Set(ids).union(planes).union(parents).sorted { $0.serial < $1.serial }
+                }
+            }
             guard nextSubmission < UInt64.max else { throw GPUError.outOfMemory }
             nextSubmission += 1
-            let unique: [ResourceID]
-            if ids.count == 1, resources[ids[0]]?.descriptor.buffer != nil {
-                // Buffers have no texture view parents or external planes to pin.
-                unique = ids
-            } else {
-                let planes = ids.flatMap { resources[$0]?.descriptor.externalPlanes ?? [] }
-                let parents = (ids + planes).compactMap { resources[$0]?.descriptor.textureView?.texture }
-                unique = Set(ids).union(planes).union(parents).sorted { $0.serial < $1.serial }
-            }
             for id in unique { resources[id]!.uses += 1 }
             let submission = Submission(sequence: nextSubmission, resources: unique)
             let retirementPredecessor = tail

@@ -44,12 +44,26 @@ struct DescriptorTotals {
 /// of the key. Image views and samplers have their own distinct resource IDs.
 struct DrawBindings {
     private var pipeline: ResourceID?
+    // Keep only the most recent complete set. Resources are pinned while the list is
+    // planned and a pipeline ID fixes slot order, descriptor types and array elements.
+    struct Material {
+        let uniforms: [ComputeBindingSlot: StorageBufferBinding]
+        let storage: [ComputeBindingSlot: StorageBufferBinding]
+        let textures: [ComputeBindingSlot: ResourceID]
+        let samplers: [ComputeBindingSlot: ResourceID]
+        let writes: [VulkanDevice.DescriptorWrite]
+    }
+
+    var material: Material?
+    var layoutCounts: [UInt32: UInt32] = [:]
     var buffers: [(source: StorageBufferBinding, write: VulkanDevice.DescriptorWrite)] = []
     var handles: [(source: ResourceID, write: VulkanDevice.DescriptorWrite)] = []
 
     mutating func begin(_ id: ResourceID) {
         guard id != pipeline else { return }
         pipeline = id
+        material = nil
+        layoutCounts.removeAll(keepingCapacity: true)
         buffers.removeAll(keepingCapacity: true)
         handles.removeAll(keepingCapacity: true)
     }
@@ -127,7 +141,16 @@ extension VulkanDevice {
         additionalBuffers: [ComputeBindingSlot: StorageBufferBinding] = [:],
         renderPipeline: ResourceID? = nil, totals: inout DescriptorTotals
     ) throws -> [DescriptorWrite] {
-        if let renderPipeline { totals.lastDraw.begin(renderPipeline) }
+        let cacheable = renderPipeline != nil && externalSlots.isEmpty && accelerationSlots.isEmpty
+        if let renderPipeline {
+            totals.lastDraw.begin(renderPipeline)
+            if cacheable, let material = totals.lastDraw.material,
+               material.uniforms == additionalBuffers, material.storage == suppliedBuffers,
+               material.textures == textureResources, material.samplers == samplerResources {
+                for (type, count) in totals.lastDraw.layoutCounts { totals.add(type, count) }
+                return material.writes
+            }
+        }
         var writes: [DescriptorWrite] = []
         writes.reserveCapacity(bufferBindings.count + sampledTextures.count + storageTextures.count + samplerSlots.count
             + accelerationSlots.count + externalSlots.count * 4)
@@ -230,6 +253,13 @@ extension VulkanDevice {
             writes.append(.init(set: Int(slot.group), binding: bindings.parameters, type: VK.DescriptorType.uniformBuffer,
                                 buffer: external.parameters.handle, offset: 0,
                                 range: UInt64(ComputeShaderArtifact.ExternalTextureLayout.parameterByteSize)))
+        }
+        if cacheable {
+            if totals.lastDraw.layoutCounts.isEmpty {
+                for write in writes { totals.lastDraw.layoutCounts[write.type, default: 0] += 1 }
+            }
+            totals.lastDraw.material = .init(uniforms: additionalBuffers, storage: suppliedBuffers,
+                                             textures: textureResources, samplers: samplerResources, writes: writes)
         }
         return writes
     }

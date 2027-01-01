@@ -209,6 +209,9 @@ extension VulkanDevice {
         if let readback = batch.readback { if recycle { recycleHostBuffer(readback, readback: true) } else { native.destroy(readback) } }
         if let scratch = batch.scratch { native.destroy(scratch) }
         batch.owned.forEach { native.destroy($0) }
+        for buffer in batch.topLevelBuffers {
+            if recycle { recycleBufferStorage(buffer) } else { native.destroy(buffer) }
+        }
         batch.framebuffers.forEach { native.g.destroyFramebuffer(device, $0, nil) }
         batch.renderPasses.forEach { native.g.destroyRenderPass(device, $0, nil) }
         batch.views.values.forEach { native.g.destroyImageView(device, $0, nil) }
