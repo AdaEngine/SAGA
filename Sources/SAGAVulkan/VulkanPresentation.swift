@@ -447,18 +447,37 @@ final class VulkanPresenter {
 }
 
 
-extension VulkanDevice: PresentationBackendDevice {
+extension VulkanDevice: PipelinedPresentationBackendDevice {
+    public nonisolated var supportsPipelinedPresentation: Bool { supportsPipelinedCommands }
+
+    public func present(
+        _ submission: Submission, source: ResourceID, surface: UInt32, onSubmitted: @escaping @Sendable () -> Void
+    ) async throws {
+        try requireActive()
+        while submissions.presenting != nil {
+            await withCheckedContinuation { submissionWaiters.append($0) }
+            try requireActive()
+        }
+        try await present(submission, source: source, surface: surface, admitted: onSubmitted)
+    }
+
     public func present(_ submission: Submission, source: ResourceID) async throws {
         guard let presenter else { throw GPUError.unsupported("This Vulkan device has no presentation surface") }
         try await present(submission, source: source, presenter: presenter)
     }
 
     public func present(_ submission: Submission, source: ResourceID, surface: UInt32) async throws {
+        try await present(submission, source: source, surface: surface, admitted: nil)
+    }
+
+    private func present(
+        _ submission: Submission, source: ResourceID, surface: UInt32, admitted: (@Sendable () -> Void)?
+    ) async throws {
         guard supportsPresentation else { throw GPUError.unsupported("This Vulkan device has no presentation surface") }
         guard let presenter = surface == 0 ? presenter : extraPresenters[surface] else {
             throw GPUError.validation("Unknown presentation surface")
         }
-        try await present(submission, source: source, presenter: presenter)
+        try await present(submission, source: source, presenter: presenter, onSubmitted: admitted)
     }
 
     /// Attaches a window to a device created with swapchain support.
@@ -557,7 +576,9 @@ extension VulkanDevice: PresentationBackendDevice {
         }
     }
 
-    private func present(_ submission: Submission, source: ResourceID, presenter: VulkanPresenter) async throws {
+    private func present(
+        _ submission: Submission, source: ResourceID, presenter: VulkanPresenter, onSubmitted: (@Sendable () -> Void)? = nil
+    ) async throws {
         try requireActive()
         guard let texture = textures[source], texture.descriptor.usage.contains(.copySource),
               texture.descriptor.sampleCount == 1, texture.format.aspect == VK.Image.aspectColor else {
@@ -655,7 +676,15 @@ extension VulkanDevice: PresentationBackendDevice {
                 }
             }
         }
-        try await waitForBatch(batch)
+        // Only a successful queuePresent admits a successor. On retry or failure,
+        // finish the fence and swapchain bookkeeping before releasing the queue.
+        let admitted = result == VK.success && onSubmitted != nil
+        if admitted {
+            submissions.submitted(fence: batch.fence, resources: submission.resources, presentation: true)
+            onSubmitted?()
+        }
+        try await waitForBatch(batch, pipelined: admitted)
+        if admitted { finishSubmission(fence: batch.fence) }
         releaseBatch(batch, recycle: true)
         if presenter.target.invalidatesSwapchain(after: result), presenter.rebuilds == generation, presenter.swapchain == acquiredSwapchain {
             // On some failures the presentation wait was never queued and renderDone stays signaled.

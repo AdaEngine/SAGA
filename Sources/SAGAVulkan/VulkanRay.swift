@@ -3,6 +3,8 @@ import SAGABackend
 import SAGAShaderIR
 import SAGACompiler
 
+extension VulkanDevice: PipelinedAccelerationBackendDevice {}
+
 // Acceleration structures (VK_KHR_acceleration_structure) for ray queries. Structures live in host-visible buffers with
 // device addresses; builds read vertex, index and instance data by address and write into the structure's buffer.
 
@@ -266,8 +268,9 @@ extension VulkanDevice {
             guard let target = accelerationStructures[destination] else {
                 throw GPUError.validation("Unknown Vulkan acceleration structure build input")
             }
-            let records = try native.makeHostBuffer(size: UInt64(max(1, instances.count)) * 64)
-            batch.owned.append(records)
+            // All 64 bytes of every consumed record are written below.
+            let records = try acquireBufferStorage(size: UInt64(max(1, instances.count)) * 64, zeroed: false)
+            batch.topLevelBuffers.append(records)
             for (index, instance) in instances.enumerated() {
                 guard let bottom = accelerationStructures[instance.accelerationStructure], instance.transform.count == 12 else {
                     throw GPUError.validation("Invalid Vulkan top-level acceleration structure instance")
@@ -291,8 +294,15 @@ extension VulkanDevice {
         batch: inout PendingBatch, ray: VulkanRayFunctions
     ) throws {
         let sizes = try buildSizes(top: top, input: input, primitives: max(1, primitives))
-        let scratch = try native.makeHostBuffer(size: sizes.scratch + 512)
-        batch.owned.append(scratch)
+        let scratch: VulkanHostBuffer
+        if top {
+            scratch = try acquireBufferStorage(size: sizes.scratch + 512, zeroed: false)
+            batch.topLevelBuffers.append(scratch)
+        } else {
+            // Bulk BLAS uploads must not evict the per-frame buffers from the bounded pool.
+            scratch = try native.makeHostBuffer(size: sizes.scratch + 512)
+            batch.owned.append(scratch)
+        }
         // Scratch addresses must be aligned; the allocation is oversized so the aligned address stays inside it.
         let scratchAddress = (try deviceAddress(of: scratch.handle) + 255) & ~255
         var geometry = geometryWords(input)

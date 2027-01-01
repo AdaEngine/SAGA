@@ -1673,6 +1673,80 @@ private func vulkanTaskMeshPixel(taskSize: String) async throws -> UInt32? {
     } catch { await device.close(); throw error }
 }
 
+@Test(.enabled(if: vulkanAvailable), .gpuExclusive, .timeLimit(.minutes(1)))
+func vulkanPipelinedBuildsAllowIndependentWorkAndKeepRayResultsInOrder() async throws {
+    let adapter = try #require(VulkanBackend.requestAdapter())
+    let backend = try VulkanDevice(adapter: adapter, timeout: .seconds(10), pipelineCommands: true)
+    let device = try await Device.make(backend: backend)
+    #if DEBUG
+    let probe = VulkanAdmissionProbe()
+    #endif
+    do {
+        guard backend.capabilities.features.contains(.rayQuery) else { await device.close(); return }
+        let shader = try IndependentShaderCompiler().compileCompute(.wgsl("""
+            enable wgpu_ray_query;
+            @group(0) @binding(0) var<storage, read_write> output: array<u32, 1>;
+            @group(0) @binding(1) var scene: acceleration_structure;
+            @compute @workgroup_size(1) fn main() {
+                var query: ray_query;
+                rayQueryInitialize(&query, scene, RayDesc(0u, 255u, 0.1, 10.0,
+                    vec3f(0.25, 0.25, 0.0), vec3f(0.0, 0.0, 1.0)));
+                while rayQueryProceed(&query) { rayQueryConfirmIntersection(&query); }
+                let hit = rayQueryGetCommittedIntersection(&query);
+                output[0] = hit.instance_custom_data;
+            }
+            """), to: .spirv)
+        let pipeline = try await device.createComputePipeline(shader)
+        let vertices = try await device.createBuffer(.init(size: 36, usage: [.vertex, .copyDestination]))
+        let output = try await device.createBuffer(.init(size: 4, usage: [.storage, .copySource, .copyDestination]))
+        let readback = try await device.createBuffer(.init(size: 4, usage: [.copyDestination, .mapRead]))
+        let bottom = try await device.createAccelerationStructure(.init(maxTriangleCount: 1))
+        let top = try await device.createAccelerationStructure(.init(maxInstanceCount: 1))
+        let geometry = AccelerationStructureTriangleGeometry(vertexBuffer: vertices, vertexStride: 12, vertexCount: 3)
+        _ = try await device.submitCommands([
+            .write(buffer: vertices, offset: 0, words: [0, 0, 0, Float(1).bitPattern, 0, 0, 0, Float(1).bitPattern, 0]),
+            .buildAccelerationStructure(destination: bottom, geometry: geometry),
+        ]).wait()
+        #if DEBUG
+        await backend.holdRetirement { await probe.reachedFence() }
+        #endif
+        var frames: [(CommandTicket, CommandTicket, CommandTicket)] = []
+        for id in UInt32(1)...8 {
+            let build = try await device.submitCommands([
+                .buildTopLevelAccelerationStructure(destination: top, instances: [.init(
+                    accelerationStructure: bottom, transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1], instanceID: id)]),
+            ])
+            let clear = try await device.submitCommands([.clearBuffer(buffer: output)])
+            let trace = try await device.submitCommands([
+                .dispatchCompute(pipeline: pipeline, bindings: [.init(binding: 0): output], workgroups: .init(x: 1),
+                                 accelerationStructures: [.init(binding: 1): top]),
+                .copy(source: output, destination: readback), .read(buffer: readback, byteCount: 4)
+            ])
+            frames.append((build, clear, trace))
+        }
+        #if DEBUG
+        // The independent clear may enter the native queue. The ray query must wait
+        // for the pending build to succeed before it can consume that structure.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await probe.count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
+        #expect(await probe.count == 2)
+        await probe.resume.release()
+        #endif
+        for (index, frame) in frames.enumerated() {
+            _ = try await frame.0.wait()
+            _ = try await frame.1.wait()
+            #expect(try await frame.2.wait() == [[UInt32(index + 1)]])
+        }
+    } catch {
+        #if DEBUG
+        await probe.resume.release()
+        #endif
+        await device.close()
+        throw error
+    }
+    await device.close()
+}
+
 @Test(.enabled(if: vulkanAvailable), .gpuExclusive) func vulkanRayQueryUsesBoundTopLevelStructure() async throws {
     let backend = try VulkanBackend.makeDevice()
     let device = try await Device.make(backend: backend)

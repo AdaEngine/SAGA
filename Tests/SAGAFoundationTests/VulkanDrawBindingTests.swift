@@ -44,6 +44,11 @@ private extension VulkanDevice {
         let base = try draw(0, 16, first, nearest)
         let repeated = try draw(0, 16, first, nearest)
         #expect(base == repeated)
+        // A second draw of the same material should share the complete immutable write list.
+        let reused = base.withUnsafeBufferPointer { a in
+            repeated.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
+        }
+        #expect(reused)
         #expect(base.count == 3)
         let changed = try draw(256, 16, second, linear)
         #expect(changed[0].offset == 256)
@@ -57,6 +62,14 @@ private extension VulkanDevice {
         #expect(totals.counts == [VK.DescriptorType.uniformBuffer: 5, VK.DescriptorType.sampledImage: 5,
                                   VK.DescriptorType.sampler: 5])
         #expect(throws: (any Error).self) { try draw(256, 512, second, linear, layout: 2, group: 1) }
+        let anotherImage = try draw(256, 8, first, linear, layout: 2, group: 1)
+        #expect(anotherImage[1].image == base[1].image)
+        #expect(anotherImage[2].sampler == changed[2].sampler)
+        let anotherSampler = try draw(256, 8, first, nearest, layout: 2, group: 1)
+        #expect(anotherSampler[2].sampler == base[2].sampler)
+        let anotherOffset = try draw(0, 8, first, nearest, layout: 2, group: 1)
+        #expect(anotherOffset[0].offset == 0)
+        #expect(anotherOffset[0].set == 1)
     }
 }
 

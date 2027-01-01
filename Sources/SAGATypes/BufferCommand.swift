@@ -387,7 +387,8 @@ public enum BufferCommand: Sendable, Equatable {
         accelerationStructures: [ResourceID: AccelerationStructureDescriptor] = [:],
         maxComputeWorkgroupsPerDimension: UInt32 = DispatchWorkgroups.defaultMaximumDimension,
         maxTaskWorkgroupTotalCount: UInt32 = .max, maxTaskWorkgroupsPerDimension: UInt32 = .max,
-        maxMeshWorkgroupTotalCount: UInt32 = .max, maxMeshWorkgroupsPerDimension: UInt32 = .max
+        maxMeshWorkgroupTotalCount: UInt32 = .max, maxMeshWorkgroupsPerDimension: UInt32 = .max,
+        followsIndexedDraw: Bool = false
     ) throws {
         @discardableResult
         func require(
@@ -493,6 +494,50 @@ public enum BufferCommand: Sendable, Equatable {
             blendConstant: RenderClearColor, additionalColors: [UInt32: RenderColorAttachment], raster: RenderRasterState,
             immediates: [UInt32]
         ) throws {
+            func validateGeometry() throws {
+                // Consecutive indexed commands compare every vertex slot as well as
+                // the pipeline and bind groups. Buffer, offset and range can still change.
+                if !followsIndexedDraw {
+                    var vertexBindings: [Int: VertexBufferBinding] = [:]
+                    for (index, binding) in bindings.enumerated() {
+                        guard let slot = binding.slot.map({ Int(exactly: $0) }) ?? index,
+                              UInt64(slot) < UInt64(maxVertexBuffers), vertexBindings.updateValue(binding, forKey: slot) == nil else {
+                            throw GPUError.validation("Invalid or duplicate vertex buffer slot")
+                        }
+                    }
+                    func groupSpan(_ keys: some Sequence<ComputeBindingSlot>) -> UInt64 {
+                        keys.reduce(0) { max($0, UInt64($1.group) + 1) }
+                    }
+                    let boundGroupSpan = max(groupSpan(uniforms.keys), groupSpan(storageBuffers.keys),
+                                             groupSpan(boundTextures.keys), groupSpan(samplerBindings.keys))
+                    let vertexSpan = vertexBindings.keys.max().map { UInt64($0) + 1 } ?? 0
+                    guard boundGroupSpan + vertexSpan <= UInt64(maxBindGroupsPlusVertexBuffers) else {
+                        throw GPUError.validation("Bind groups and vertex buffer slots exceed the combined limit")
+                    }
+                    guard pipeline.vertexBuffers.enumerated().allSatisfy({ $0.element.attributes.isEmpty || vertexBindings[$0.offset] != nil }) else {
+                        throw GPUError.validation("Vertex buffers do not match pipeline slots")
+                    }
+                }
+                let maximumEnd = UInt64(UInt32.max) + 1
+                guard vertexEnd <= maximumEnd, instanceEnd <= maximumEnd else {
+                    throw GPUError.validation("Draw vertex or instance range exceeds 32-bit indices")
+                }
+                for (index, binding) in bindings.enumerated() {
+                    let slot = binding.slot.map(Int.init) ?? index
+                    let layout = slot < pipeline.vertexBuffers.count ? pipeline.vertexBuffers[slot] : nil
+                    let end = layout?.stepMode == .instance ? instanceEnd : vertexEnd
+                    let required = layout.map { end == 0 || $0.attributes.isEmpty ? 0 : (end - 1) * UInt64($0.stride) + $0.attributeEnd } ?? 0
+                    guard binding.buffer.device == device, let buffer = descriptors[binding.buffer],
+                          buffer.usage.contains(.vertex), binding.offset % 4 == 0,
+                          binding.offset <= buffer.size, required <= buffer.size - binding.offset else {
+                        throw GPUError.validation("Invalid vertex buffer, usage, offset or fetch range")
+                    }
+                }
+            }
+
+            // The previous command in this submission validated this exact read-only
+            // state. Check the new geometry here and its index range in requireIndex.
+            if followsIndexedDraw { return try validateGeometry() }
             // Each additional color location is checked against the pipeline below.
             guard pipeline.id.device == device, (target == nil) == (pipeline.colorFormat == nil),
                   additionalColors.count == pipeline.additionalColorTargets.count else {
@@ -640,25 +685,6 @@ public enum BufferCommand: Sendable, Equatable {
             }
             guard let renderExtent else { throw GPUError.validation("Render pass requires at least one attachment") }
             try raster.validate(width: renderExtent.width, height: renderExtent.height, maximumViewportDimension: maximumViewportDimension)
-            var vertexBindings: [Int: VertexBufferBinding] = [:]
-            for (index, binding) in bindings.enumerated() {
-                guard let slot = binding.slot.map({ Int(exactly: $0) }) ?? index,
-                      UInt64(slot) < UInt64(maxVertexBuffers), vertexBindings.updateValue(binding, forKey: slot) == nil else {
-                    throw GPUError.validation("Invalid or duplicate vertex buffer slot")
-                }
-            }
-            func groupSpan(_ keys: some Sequence<ComputeBindingSlot>) -> UInt64 {
-                keys.reduce(0) { max($0, UInt64($1.group) + 1) }
-            }
-            let boundGroupSpan = max(groupSpan(uniforms.keys), groupSpan(storageBuffers.keys),
-                                     groupSpan(boundTextures.keys), groupSpan(samplerBindings.keys))
-            let vertexSpan = vertexBindings.keys.max().map { UInt64($0) + 1 } ?? 0
-            guard boundGroupSpan + vertexSpan <= UInt64(maxBindGroupsPlusVertexBuffers) else {
-                throw GPUError.validation("Bind groups and vertex buffer slots exceed the combined limit")
-            }
-            guard pipeline.vertexBuffers.enumerated().allSatisfy({ $0.element.attributes.isEmpty || vertexBindings[$0.offset] != nil }) else {
-                throw GPUError.validation("Vertex buffers do not match pipeline slots")
-            }
             guard uniforms.count == pipeline.uniforms.count else {
                 throw GPUError.validation("Uniform bindings do not match the render pipeline layout")
             }
@@ -744,20 +770,7 @@ public enum BufferCommand: Sendable, Equatable {
                     writableRanges[binding.buffer, default: []].append(range)
                 }
             }
-            let maximumEnd = UInt64(UInt32.max) + 1
-            guard vertexEnd <= maximumEnd, instanceEnd <= maximumEnd else {
-                throw GPUError.validation("Draw vertex or instance range exceeds 32-bit indices")
-            }
-            for (slot, binding) in vertexBindings {
-                let layout = slot < pipeline.vertexBuffers.count ? pipeline.vertexBuffers[slot] : nil
-                let end = layout?.stepMode == .instance ? instanceEnd : vertexEnd
-                let required = layout.map { end == 0 || $0.attributes.isEmpty ? 0 : (end - 1) * UInt64($0.stride) + $0.attributeEnd } ?? 0
-                guard binding.buffer.device == device, let buffer = descriptors[binding.buffer],
-                      buffer.usage.contains(.vertex), binding.offset % 4 == 0,
-                      binding.offset <= buffer.size, required <= buffer.size - binding.offset else {
-                    throw GPUError.validation("Invalid vertex buffer, usage, offset or fetch range")
-                }
-            }
+            try validateGeometry()
         }
         func requireIndex(_ index: IndexBufferBinding, pipeline: RenderPipeline, end: UInt64 = 0) throws {
             guard !pipeline.primitive.topology.isStrip || pipeline.primitive.stripIndexFormat == index.format else {

@@ -345,6 +345,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
     var quarantinedReleasesForTesting = 0
     var lastImageViewCount = 0
     var lastGraphicsPipelineBindCount = 0
+    var lastDescriptorSetCapacity: UInt32 = 0
     #endif
     /// Retired resource buffers keyed by their native capacity. SAGA exposes freshly zeroed storage for every new ID.
     private var idleResourceBuffers: [UInt64: [VulkanHostBuffer]] = [:]
@@ -355,9 +356,9 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
 
     init(adapter: VulkanAdapter, timeout: Duration, surface: VulkanSurfaceTarget? = nil, enablePresentation: Bool = false,
          provider: (any VulkanCreationProvider)? = nil,
-         pipelineCommands: Bool = VulkanSubmissionWindow.requested) throws {
-        supportsPipelinedCommands = pipelineCommands
+         pipelineCommands: Bool? = nil) throws {
         let presentable = surface != nil || enablePresentation
+        supportsPipelinedCommands = pipelineCommands ?? VulkanSubmissionWindow.requested(presentable: presentable)
         native = try VulkanNativeDevice(adapter: adapter, swapchain: presentable, provider: provider)
         self.adapter = adapter
         supportsPresentation = presentable
@@ -437,23 +438,25 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
         try requireActive()
         try descriptor.validate(against: capabilities)
         guard buffers[id] == nil else { throw GPUError.validation("Duplicate Vulkan buffer") }
-        let size = max(4, (descriptor.size + 3) & ~3)
-        let storage: VulkanHostBuffer
+        let storage = try acquireBufferStorage(size: descriptor.size, zeroed: true)
+        buffers[id] = Buffer(descriptor: descriptor, native: storage)
+    }
+
+    func acquireBufferStorage(size requested: UInt64, zeroed: Bool) throws -> VulkanHostBuffer {
+        let size = max(4, (requested + 3) & ~3)
         if let reused = idleResourceBuffers[size]?.popLast() {
             if idleResourceBuffers[size]?.isEmpty == true { idleResourceBuffers[size] = nil }
             idleResourceBufferBytes -= reused.allocationSize
             idleResourceBufferCount -= 1
-            reused.mapped.initializeMemory(as: UInt8.self, repeating: 0, count: Int(size))
-            storage = reused
-        } else {
-            do {
-                storage = try native.makeHostBuffer(size: descriptor.size)
-            } catch GPUError.outOfMemory where idleResourceBufferCount > 0 {
-                releaseIdleResourceBuffers()
-                storage = try native.makeHostBuffer(size: descriptor.size)
-            }
+            if zeroed { reused.mapped.initializeMemory(as: UInt8.self, repeating: 0, count: Int(size)) }
+            return reused
         }
-        buffers[id] = Buffer(descriptor: descriptor, native: storage)
+        do {
+            return try native.makeHostBuffer(size: size, zeroed: zeroed)
+        } catch GPUError.outOfMemory where idleResourceBufferCount > 0 {
+            releaseIdleResourceBuffers()
+            return try native.makeHostBuffer(size: size, zeroed: zeroed)
+        }
     }
 
     public func allocatePlanarExternalTexture(id: ResourceID, descriptor: PlanarExternalTextureDescriptor) throws {
@@ -489,14 +492,19 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
         invalidateDispatchRecording(using: id)
         if pendingDispatchRecording?.resources.contains(id) == true {
             pendingDispatchRecording?.retiredBuffers.append(buffer.native)
-        } else if !terminal,
-                  buffer.native.allocationSize <= Self.idleResourceBufferByteLimit - idleResourceBufferBytes,
-                  idleResourceBufferCount < Self.idleResourceBufferCountLimit {
-            idleResourceBuffers[buffer.native.size, default: []].append(buffer.native)
-            idleResourceBufferBytes += buffer.native.allocationSize
+        } else {
+            recycleBufferStorage(buffer.native)
+        }
+    }
+
+    func recycleBufferStorage(_ buffer: VulkanHostBuffer) {
+        if !terminal, buffer.allocationSize <= Self.idleResourceBufferByteLimit - idleResourceBufferBytes,
+           idleResourceBufferCount < Self.idleResourceBufferCountLimit {
+            idleResourceBuffers[buffer.size, default: []].append(buffer)
+            idleResourceBufferBytes += buffer.allocationSize
             idleResourceBufferCount += 1
         } else {
-            native.destroy(buffer.native)
+            native.destroy(buffer)
         }
     }
 
@@ -728,6 +736,8 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
         var scratch: VulkanHostBuffer?
         /// Host buffers of acceleration structure builds, released with the batch.
         var owned: [VulkanHostBuffer] = []
+        // TLAS inputs and scratch are short-lived and usually the same size every frame.
+        var topLevelBuffers: [VulkanHostBuffer] = []
         var views: [ImageViewKey: UInt64] = [:]
         var descriptorSets: [DescriptorSetKey: [UInt64]] = [:]
         var renderPasses: [UInt64] = []
@@ -807,6 +817,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
         var descriptorTotals = DescriptorTotals()
         var indirectLimits: [(linear: UInt32, axis: UInt32)] = []
 
+        var nextRecord = 0
         func planLegacy(_ recorded: BufferCommand) throws {
             if revalidate { guard recorded.resources.allSatisfy(pinned.contains) else {
                 throw GPUError.validation("Unpinned command resource")
@@ -895,8 +906,17 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
                 }
                 operations.append(.render(plan))
             case .renderIndexed:
-                let plan = try planIndexedRender(command, totals: &descriptorTotals)
+                var plan = try planIndexedRender(command, totals: &descriptorTotals)
                 descriptorTotals.sets += UInt32(plan.pipeline.setLayouts.count)
+                // Only trusted, adjacent draws can share a plan. The device has
+                // already checked each geometry range and pinned its buffers.
+                if !revalidate, measurement == nil, plan.canLoadSharedPass {
+                    while nextRecord < list.records.count, list.records[nextRecord].followsIndexedDraw {
+                        let next = list.records[nextRecord]
+                        plan.following.append(try planIndexedGeometry(list.legacy[Int(next.index)]))
+                        nextRecord += 1
+                    }
+                }
                 operations.append(.render(plan))
             case .renderMultiIndirect(let draw, let count):
                 var plan = try planIndirectRender(draw, slot: 0, totals: &descriptorTotals)
@@ -1026,7 +1046,9 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
             }
         }
 
-        for record in list.records {
+        while nextRecord < list.records.count {
+            let record = list.records[nextRecord]
+            nextRecord += 1
             if record.kind == .legacy {
                 try planLegacy(list.command(for: record))
             } else {
@@ -1277,6 +1299,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
             lastRenderPassCount = batch.renderPasses.count
             lastImageViewCount = batch.views.count
             lastGraphicsPipelineBindCount = batch.graphicsPipelineBindCount
+            lastDescriptorSetCapacity = descriptorTotals.sets
             #endif
             barrier(destinationStages: VK.pipelineStageHost, destinationAccess: VK.accessHostRead)
             try vulkanCheck(f.endCommandBuffer(commandBuffer), "command recording")
