@@ -970,7 +970,7 @@ extension VulkanDevice: RenderBackendDevice {
             storageTextures: [], samplerSlots: state.samplerSlots,
             textureResources: sampledTextures, samplerResources: samplers,
             externalSlots: state.externalTextureSlots, accelerationSlots: state.accelerationSlots,
-            accelerationResources: sampledTextures, additionalBuffers: uniforms, totals: &totals)
+            accelerationResources: sampledTextures, additionalBuffers: uniforms, renderPipeline: pipeline.id, totals: &totals)
         var vertexTargets: [(buffer: UInt64, offset: UInt64)?] = Array(repeating: nil, count: pipeline.vertexBuffers.count)
         for (index, binding) in vertexBuffers.enumerated() {
             let slot = Int(binding.slot ?? UInt32(index))
