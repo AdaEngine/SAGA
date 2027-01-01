@@ -32,9 +32,37 @@ struct VkDescriptorImageInfo {
 }
 
 struct DescriptorTotals {
+    // Planning one list is synchronous. Its pinned resources and the slot order of a
+    // given render pipeline cannot change before the plans have been recorded.
+    var lastDraw = DrawBindings()
     var sets: UInt32 = 0
     var counts: [UInt32: UInt32] = [:]
     mutating func add(_ type: UInt32, _ count: UInt32 = 1) { counts[type, default: 0] += count }
+}
+
+/// One binding per layout slot, scoped to this submission. Buffer ranges are part
+/// of the key. Image views and samplers have their own distinct resource IDs.
+struct DrawBindings {
+    private var pipeline: ResourceID?
+    var buffers: [(source: StorageBufferBinding, write: VulkanDevice.DescriptorWrite)] = []
+    var handles: [(source: ResourceID, write: VulkanDevice.DescriptorWrite)] = []
+
+    mutating func begin(_ id: ResourceID) {
+        guard id != pipeline else { return }
+        pipeline = id
+        buffers.removeAll(keepingCapacity: true)
+        handles.removeAll(keepingCapacity: true)
+    }
+
+    mutating func remember(_ buffer: StorageBufferBinding, at index: Int, write: VulkanDevice.DescriptorWrite) {
+        if index < buffers.count { buffers[index] = (buffer, write) }
+        else { buffers.append((buffer, write)) }
+    }
+
+    mutating func remember(_ id: ResourceID, at index: Int, write: VulkanDevice.DescriptorWrite) {
+        if index < handles.count { handles[index] = (id, write) }
+        else { handles.append((id, write)) }
+    }
 }
 
 extension VulkanDevice: SamplerBackendDevice {
@@ -96,48 +124,81 @@ extension VulkanDevice {
         textureResources: [ComputeBindingSlot: ResourceID], samplerResources: [ComputeBindingSlot: ResourceID],
         externalSlots: [ComputeBindingSlot] = [], accelerationSlots: [ComputeBindingSlot] = [],
         accelerationResources: [ComputeBindingSlot: ResourceID] = [:],
-        additionalBuffers: [ComputeBindingSlot: StorageBufferBinding] = [:], totals: inout DescriptorTotals
+        additionalBuffers: [ComputeBindingSlot: StorageBufferBinding] = [:],
+        renderPipeline: ResourceID? = nil, totals: inout DescriptorTotals
     ) throws -> [DescriptorWrite] {
+        if let renderPipeline { totals.lastDraw.begin(renderPipeline) }
         var writes: [DescriptorWrite] = []
         writes.reserveCapacity(bufferBindings.count + sampledTextures.count + storageTextures.count + samplerSlots.count
             + accelerationSlots.count + externalSlots.count * 4)
         for (slot, usage) in bufferBindings {
-            guard let supplied = suppliedBuffers[slot] ?? additionalBuffers[slot],
-                let buffer = buffers[supplied.buffer], let type = types[slot] else {
+            guard let supplied = suppliedBuffers[slot] ?? additionalBuffers[slot] else {
+                throw GPUError.validation("Missing Vulkan buffer binding")
+            }
+            let index = writes.count
+            if renderPipeline != nil, index < totals.lastDraw.buffers.count, totals.lastDraw.buffers[index].source == supplied {
+                let write = totals.lastDraw.buffers[index].write
+                totals.add(write.type)
+                writes.append(write)
+                continue
+            }
+            guard let buffer = buffers[supplied.buffer], let type = types[slot] else {
                 throw GPUError.validation("Missing Vulkan buffer binding")
             }
             let range = try supplied.range(in: buffer.descriptor, usage: usage)
             let limit = usage == .uniform ? native.limits.maxUniformBufferRange : native.limits.maxStorageBufferRange
             guard range.count <= UInt64(limit) else { throw GPUError.validation("Buffer binding exceeds the Vulkan device limit") }
             totals.add(type)
-            writes.append(.init(set: Int(slot.group), binding: slot.binding, type: type, buffer: buffer.native.handle,
-                                offset: range.lowerBound, range: UInt64(range.count),
-                                arrayElement: slot.arrayElement ?? 0))
+            let write = DescriptorWrite(set: Int(slot.group), binding: slot.binding, type: type, buffer: buffer.native.handle,
+                                        offset: range.lowerBound, range: UInt64(range.count), arrayElement: slot.arrayElement ?? 0)
+            if renderPipeline != nil { totals.lastDraw.remember(supplied, at: index, write: write) }
+            writes.append(write)
+        }
+        // Textures and samplers immediately follow the buffers. They always occupy
+        // one write each. External textures and acceleration structures stay on the
+        // general path below, since they can expand to several different writes.
+        func appendKnownHandle(_ id: ResourceID, at index: Int) -> Bool {
+            guard renderPipeline != nil, index < totals.lastDraw.handles.count,
+                  totals.lastDraw.handles[index].source == id else { return false }
+            let write = totals.lastDraw.handles[index].write
+            totals.add(write.type)
+            writes.append(write)
+            return true
         }
         func imageWrites(_ slots: [ComputeBindingSlot], usage: TextureUsage) throws {
             for slot in slots {
-                guard let id = textureResources[slot], let texture = self.texture(for: id), texture.descriptor.usage.contains(usage),
+                guard let id = textureResources[slot] else { throw GPUError.validation("Missing or invalid Vulkan texture binding") }
+                let index = writes.count - bufferBindings.count
+                if appendKnownHandle(id, at: index) { continue }
+                guard let texture = self.texture(for: id), texture.descriptor.usage.contains(usage),
                       let type = types[slot] else {
                     throw GPUError.validation("Missing or invalid Vulkan texture binding")
                 }
                 totals.add(type)
-                writes.append(.init(set: Int(slot.group), binding: slot.binding, type: type, buffer: 0, offset: 0, range: 0,
-                                    image: texture.image, imageFormat: texture.format.vk, imageAspect: imageAspect(texture), baseMip: texture.baseMip,
-                                    viewType: viewType(texture), baseLayer: texture.baseLayer,
-                                    layerCount: texture.viewLayers ?? (texture.descriptor.dimension == .d3 ? 1 : texture.descriptor.arrayLayerCount),
-                                    mipLevels: texture.viewMips ?? texture.descriptor.mipLevelCount,
-                                    arrayElement: slot.arrayElement ?? 0))
+                let write = DescriptorWrite(
+                    set: Int(slot.group), binding: slot.binding, type: type, buffer: 0, offset: 0, range: 0,
+                    image: texture.image, imageFormat: texture.format.vk, imageAspect: imageAspect(texture), baseMip: texture.baseMip,
+                    viewType: viewType(texture), baseLayer: texture.baseLayer,
+                    layerCount: texture.viewLayers ?? (texture.descriptor.dimension == .d3 ? 1 : texture.descriptor.arrayLayerCount),
+                    mipLevels: texture.viewMips ?? texture.descriptor.mipLevelCount, arrayElement: slot.arrayElement ?? 0)
+                if renderPipeline != nil { totals.lastDraw.remember(id, at: index, write: write) }
+                writes.append(write)
             }
         }
         try imageWrites(sampledTextures, usage: .textureBinding)
         try imageWrites(storageTextures, usage: .storageBinding)
         for slot in samplerSlots {
-            guard let id = samplerResources[slot], let sampler = samplers[id], let type = types[slot] else {
+            guard let id = samplerResources[slot] else { throw GPUError.validation("Missing Vulkan sampler binding") }
+            let index = writes.count - bufferBindings.count
+            if appendKnownHandle(id, at: index) { continue }
+            guard let sampler = samplers[id], let type = types[slot] else {
                 throw GPUError.validation("Missing Vulkan sampler binding")
             }
             totals.add(type)
-            writes.append(.init(set: Int(slot.group), binding: slot.binding, type: type, buffer: 0, offset: 0, range: 0,
-                                sampler: sampler.handle, arrayElement: slot.arrayElement ?? 0))
+            let write = DescriptorWrite(set: Int(slot.group), binding: slot.binding, type: type, buffer: 0, offset: 0, range: 0,
+                                        sampler: sampler.handle, arrayElement: slot.arrayElement ?? 0)
+            if renderPipeline != nil { totals.lastDraw.remember(id, at: index, write: write) }
+            writes.append(write)
         }
         for slot in accelerationSlots {
             guard let id = accelerationResources[slot], let structure = accelerationStructures[id] else {
@@ -198,6 +259,31 @@ extension VulkanDevice {
     struct DescriptorSetKey: Hashable {
         let layout: UInt64
         let writes: [DescriptorWrite]
+
+        // A layout fixes the order and types of these writes. Hash the varying
+        // resource data only. Equality still compares the complete descriptor.
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(layout)
+            hasher.combine(writes.count)
+            for write in writes {
+                switch write.type {
+                case VK.DescriptorType.uniformBuffer, VK.DescriptorType.storageBuffer:
+                    hasher.combine(write.buffer)
+                    hasher.combine(write.offset)
+                    hasher.combine(write.range)
+                case VK.DescriptorType.sampledImage, VK.DescriptorType.storageImage:
+                    hasher.combine(write.image)
+                    hasher.combine(write.baseMip)
+                    hasher.combine(write.baseLayer)
+                    hasher.combine(write.mipLevels)
+                    hasher.combine(write.layerCount)
+                case VK.DescriptorType.sampler:
+                    hasher.combine(write.sampler)
+                default:
+                    hasher.combine(write)
+                }
+            }
+        }
     }
 
     /// Each binding configuration is immutable for the life of its batch.
