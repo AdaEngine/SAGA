@@ -301,6 +301,7 @@ public enum BufferCommand: Sendable, Equatable {
         case .renderIndexed(let p, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _): p.accelerationStructureBindings.isEmpty
         case .renderIndirect(let p, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _): p.accelerationStructureBindings.isEmpty
         case .write, .writeBytes, .copy, .clearBuffer, .read: true
+        case .writeTexture, .copyBufferToTexture, .copyTextureToTexture, .copyTextureToBuffer, .copyTextureRegionToBuffer: true
         default: false
         }
     }

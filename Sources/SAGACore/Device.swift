@@ -107,7 +107,8 @@ public actor Device {
     }
     private var accelerationDependencies: [ResourceID: Set<ResourceID>] = [:]
     private var builtAccelerationStructures: Set<ResourceID> = []
-    private var pendingAccelerationBuilds: [ResourceID: Int] = [:]
+    // Keep the newest build of each destination until that exact submission retires.
+    private var pendingAccelerationBuilds: [ResourceID: CommandTicket] = [:]
     private struct MappingSession {
         enum Phase { case queued, opening, mapped, closing }
         let handle: BufferMapping
@@ -974,17 +975,18 @@ public actor Device {
         })
         let queue = commandBackend as? any PipelinedAccelerationBackendDevice
         let pipelines = queue?.supportsPipelinedCommands == true
-        // A pending build may fail. Wait for its result before rechecking dependencies.
-        // Once this list reaches the native queue, independent work can follow it.
-        let priorBuilds = pipelines && !pendingAccelerationBuilds.isEmpty ? tail : nil
+        // A pending build may fail. The latest build ticket retires after all earlier
+        // builds. Unrelated commands submitted since then only need native queue order.
+        let priorBuild = pipelines ? pendingAccelerationBuilds.values.max(by: { $0.sequence < $1.sequence }) : nil
         let (sequence, completion) = try enqueue(.validated(commandResources), pipelines: pipelines) { submission, submitted in
-            await priorBuilds?()
+            if let priorBuild { _ = await priorBuild.completion.result }
             return try await self.submitAccelerationCommands(
                 submission.markingCommandsValidated(), list: list, builds: buildDestinations,
                 backend: commandBackend, onSubmitted: pipelines ? submitted : nil)
         }
-        for id in buildDestinations { pendingAccelerationBuilds[id, default: 0] += 1 }
-        return CommandTicket(sequence: sequence, completion: completion)
+        let ticket = CommandTicket(sequence: sequence, completion: completion)
+        for id in buildDestinations { pendingAccelerationBuilds[id] = ticket }
+        return ticket
     }
 
     private func submitAccelerationCommands(
@@ -992,9 +994,8 @@ public actor Device {
         onSubmitted: (@Sendable () -> Void)?
     ) async throws -> [[UInt32]] {
         defer {
-            for id in builds {
-                if let count = pendingAccelerationBuilds[id], count > 1 { pendingAccelerationBuilds[id] = count - 1 }
-                else { pendingAccelerationBuilds.removeValue(forKey: id) }
+            for id in builds where pendingAccelerationBuilds[id]?.sequence == submission.sequence {
+                pendingAccelerationBuilds.removeValue(forKey: id)
             }
         }
         try requireActive()

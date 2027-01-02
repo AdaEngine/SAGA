@@ -2,6 +2,130 @@ import Testing
 import SAGATypes
 import SAGABackend
 import SAGACore
+import SAGAShaderIR
+
+private actor QueuedBuildBackend: PipelinedAccelerationBackendDevice {
+    nonisolated let capabilities = try! DeviceCapabilities(maxBufferSize: 1024)
+    let retireBuild = Gate()
+    let retireSecond = Gate()
+    let secondStarted = BackendCompletion()
+    let consumerStarted = BackendCompletion()
+    private(set) var submissions: [UInt64] = []
+    let failBuild: Bool
+    let failReplacement: Bool
+
+    init(failBuild: Bool, failReplacement: Bool = false) {
+        self.failBuild = failBuild
+        self.failReplacement = failReplacement
+    }
+
+    func allocateBuffer(id: ResourceID, descriptor: BufferDescriptor) {}
+    func destroyBuffer(id: ResourceID) {}
+    func submit(_ submission: Submission) {}
+    func allocateAccelerationStructure(id: ResourceID, descriptor: AccelerationStructureDescriptor) {}
+    func destroyAccelerationStructure(id: ResourceID) {}
+    func allocateComputePipeline(_ pipeline: ComputePipeline, shader: ComputeShaderArtifact) {}
+    func destroyComputePipeline(id: ResourceID) {}
+    func submitCommands(_ submission: Submission, commands: [BufferCommand]) async throws -> [[UInt32]] {
+        throw GPUError.validation("Unexpected serial submission")
+    }
+
+    func submitCommandList(
+        _ submission: Submission, list: CommandList, onSubmitted: @escaping @Sendable () -> Void
+    ) async throws -> [[UInt32]] {
+        submissions.append(submission.sequence)
+        onSubmitted()
+        switch submissions.count {
+        case 1:
+            await retireBuild.wait()
+            if failBuild { throw GPUError.validation("build failed") }
+        case 2:
+            await secondStarted.finish(.success(()))
+            await retireSecond.wait()
+            if failReplacement { throw GPUError.validation("replacement failed") }
+        default:
+            await consumerStarted.finish(.success(()))
+        }
+        return []
+    }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+func pipelinedBuildWaitsOnlyForTheBuildTicket(failBuild: Bool) async throws {
+    let backend = QueuedBuildBackend(failBuild: failBuild)
+    let device = try await Device.make(backend: backend)
+    let vertices = try await device.createBuffer(.init(size: 36, usage: .vertex))
+    let unrelated = try await device.createBuffer(.init(size: 4, usage: .copyDestination))
+    let bottom = try await device.createAccelerationStructure(.init(maxTriangleCount: 1))
+    let top = try await device.createAccelerationStructure(.init(maxInstanceCount: 1))
+    let geometry = AccelerationStructureTriangleGeometry(vertexBuffer: vertices, vertexStride: 12, vertexCount: 3)
+    let build = try await device.submitCommands([.buildAccelerationStructure(destination: bottom, geometry: geometry)])
+    let upload = try await device.writeBuffer(unrelated, bytes: [0, 0, 0, 0])
+    let consumer = try await device.submitCommands([
+        .buildTopLevelAccelerationStructure(destination: top, instances: [.init(accelerationStructure: bottom)])
+    ])
+    await #expect(throws: Never.self) { try await backend.secondStarted.wait(timeout: .seconds(3)) }
+    #expect(await backend.submissions == [build.sequence, upload.sequence])
+    await backend.retireBuild.release()
+    if !failBuild {
+        // The upload is already in native queue order. It may still be executing.
+        await #expect(throws: Never.self) { try await backend.consumerStarted.wait(timeout: .seconds(3)) }
+    }
+    await backend.retireSecond.release()
+    _ = try await upload.wait()
+    if failBuild {
+        await #expect(throws: GPUError.self) { try await build.wait() }
+        await #expect(throws: GPUError.self) { try await consumer.wait() }
+        #expect(await backend.submissions == [build.sequence, upload.sequence])
+    } else {
+        _ = try await build.wait()
+        _ = try await consumer.wait()
+        #expect(await backend.submissions == [build.sequence, upload.sequence, consumer.sequence])
+    }
+    await device.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+func pipelinedRebuildKeepsTheNewestTicket(failReplacement: Bool) async throws {
+    let backend = QueuedBuildBackend(failBuild: false, failReplacement: failReplacement)
+    let device = try await Device.make(backend: backend)
+    let vertices = try await device.createBuffer(.init(size: 36, usage: .vertex))
+    let bottom = try await device.createAccelerationStructure(.init(maxTriangleCount: 1))
+    let top = try await device.createAccelerationStructure(.init(maxInstanceCount: 1))
+    let geometry = AccelerationStructureTriangleGeometry(vertexBuffer: vertices, vertexStride: 12, vertexCount: 3)
+    let command = BufferCommand.buildAccelerationStructure(destination: bottom, geometry: geometry)
+    let first = try await device.submitCommands([command])
+    let second = try await device.submitCommands([command])
+    await backend.retireBuild.release()
+    _ = try await first.wait()
+    await #expect(throws: Never.self) { try await backend.secondStarted.wait(timeout: .seconds(3)) }
+    let consumer: CommandTicket
+    do {
+        consumer = try await device.submitCommands([
+            .buildTopLevelAccelerationStructure(destination: top, instances: [.init(accelerationStructure: bottom)])
+        ])
+    } catch {
+        await backend.retireSecond.release()
+        throw error
+    }
+    await backend.retireSecond.release()
+    if failReplacement {
+        await #expect(throws: GPUError.self) { try await second.wait() }
+        await #expect(throws: GPUError.self) { try await consumer.wait() }
+        #expect(await backend.submissions == [first.sequence, second.sequence])
+    } else {
+        _ = try await second.wait()
+        _ = try await consumer.wait()
+        #expect(await backend.submissions == [first.sequence, second.sequence, consumer.sequence])
+    }
+    await device.close()
+}
+
+@Test func textureUploadDoesNotRequireAccelerationTracking() {
+    let destination = ResourceID(device: 1, serial: 1)
+    let upload = BufferCommand.writeTexture(destination: destination, data: [0, 0, 0, 255], region: .init(width: 1, height: 1))
+    #expect(upload.skipsAccelerationTracking)
+}
 
 private actor AccelerationResourceBackend: AccelerationStructureBackendDevice, CommandBackendDevice {
     nonisolated let capabilities = try! DeviceCapabilities(maxBufferSize: 1024)
